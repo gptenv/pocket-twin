@@ -1,0 +1,83 @@
+name: Android APKs
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    name: QEMU console and reconnect
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install QEMU and Android API stubs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 seabios ipxe-qemu
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"
+      - run: python3 tools/ci/console.py
+
+  apk:
+    name: Build ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [debug, release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK components
+        run: |
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+      - name: Build installable debug APK
+        if: matrix.variant == 'debug'
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: bash tools/build.sh debug
+      - name: Build production APK and sign when configured on main
+        if: matrix.variant == 'release'
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          KEY_B64: ${{ github.ref == 'refs/heads/main' && secrets.POCKET_KEYSTORE_B64 || '' }}
+          POCKET_KEY_PASSWORD: ${{ github.ref == 'refs/heads/main' && secrets.POCKET_KEY_PASSWORD || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEY_B64" || -n "$POCKET_KEY_PASSWORD" ]]; then
+            : "${KEY_B64:?Missing POCKET_KEYSTORE_B64}"
+            : "${POCKET_KEY_PASSWORD:?Missing POCKET_KEY_PASSWORD}"
+            umask 077
+            export POCKET_KEYSTORE="$RUNNER_TEMP/pocket-twin.p12"
+            trap 'rm -f "$POCKET_KEYSTORE"' EXIT
+            printf '%s' "$KEY_B64" | base64 --decode > "$POCKET_KEYSTORE"
+            unset KEY_B64
+          else
+            echo "::warning::Production signing is not configured. The unsigned APK requires signing before installation."
+          fi
+          bash tools/build.sh release
+      - name: Publish APK and SHA-256
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pocket-twin-${{ matrix.variant }}-${{ github.run_number }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            out/pocket-twin-${{ matrix.variant }}*.apk
+            out/pocket-twin-${{ matrix.variant }}*.apk.sha256

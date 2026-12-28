@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">Pocket Twin</string>
+    <string name="admin">Set up an isolated work profile on this phone, control copying out of it and manage only eSIMs downloaded through Pocket Twin.</string>
+    <style name="TwinTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#63E5C0</item>
+        <item name="android:windowBackground">#0C1318</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>
