@@ -4,12 +4,16 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: android-apks-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   console:
-    name: QEMU console and reconnect
+    name: ARM64, x86, console and phone drafts
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -23,7 +27,7 @@ jobs:
       - name: Install QEMU and Android API stubs
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 seabios ipxe-qemu
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-efi-aarch64 qemu-utils seabios ipxe-qemu
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"
       - run: python3 tools/ci/console.py
 

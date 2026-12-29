@@ -1,6 +1,7 @@
 """Pocket Twin runtime. Launched by the personal app in the user's Termux."""
 import array
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -13,6 +14,7 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
 
 os.umask(0o077)
 home = Path.home() / ".pocket-twin"
@@ -20,7 +22,8 @@ home.mkdir(mode=0o700, exist_ok=True)
 os.chdir(home)
 port, boot, memory, network = sys.argv[1:]
 key = bytes.fromhex(sys.stdin.read(64))
-if len(key) != 32 or boot not in ("cd", "disk") or memory not in ("1024", "2048", "3072"):
+if (len(key) != 32 or boot not in ("cd", "disk", "arm64")
+        or memory not in ("1024", "2048", "3072", "4096")):
     raise ValueError("Invalid launch arguments")
 lock = open("running.lock", "a")
 try:
@@ -32,7 +35,6 @@ sys.stderr = log
 server = socket.socket()
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind(("127.0.0.1", int(port)))
-server.listen(4)
 server.settimeout(0.6)
 qmp, child = socket.socketpair()
 qmp.settimeout(4)
@@ -41,9 +43,115 @@ qmp_lock = threading.Lock()
 slots = threading.BoundedSemaphore(6)
 guest = None
 failure = None
+phase = b"F"
 
 
-def start():
+ARM_ZIP = "UTM-VM-lineage-24.0-20261217-jqssun-virtio_arm64only.zip"
+ARM_SHA256 = "0368b4352f31998647d48e1ddb6a907ac455fa4167751993f562070e669791a4"
+ARM_DISKS = {
+    "vda.qcow2": (2230976512, "39a5f985757bf53b02198e97f13b69f85e4f9b99b0e11b8e3156251abd647e6b"),
+    "vdb.qcow2": (196864, "de001102cbc8ff7aa8eb6c69d750cf22b94104935a0de6277ec5f24509927745"),
+}
+
+
+def optimize_first_boot(disk):
+    """Configure the image's software graphics boot entry on the verified new copy only."""
+    # For this exact, uncompressed qcow2, the persist partition's grubenv occupies
+    # this 1 KiB block. Both hashes were checked against grub-editenv 2.12.
+    # Never look for the block in arbitrary images or rewrite an installed disk.
+    offset = 2226270720
+    with disk.open("r+b") as image:
+        image.seek(offset)
+        original = image.read(1024)
+        if hashlib.sha256(original).hexdigest() != "06d146c74343a79e8dc6e8127babb1602afd336eed4b692fa0626de13d94b5e1":
+            raise RuntimeError("Unexpected boot settings in the ARM64 image.")
+        updated = original.replace(b"android_low_perf=0\n", b"android_low_perf=1\n")
+        updated = updated.replace(b"android_nobootanim=0\n", b"android_nobootanim=1\n")
+        entry = b"grub_android_default=advancedoptions-virtio_common>android-virtio_common-mesaswrast\n"
+        updated = updated.replace(b"grub_android_default=0\n", entry).rstrip(b"#").ljust(1024, b"#")
+        if hashlib.sha256(updated).hexdigest() != "ed4dabe7057fced6de929194f43fe131c3dde842345f47d1ab13dbff50619fe7":
+            raise RuntimeError("Could not configure ARM64 boot options safely.")
+        image.seek(offset)
+        image.write(updated)
+
+
+def prepare_arm():
+    # Import only the two disks from the pinned distribution. No UTM settings or port forwards.
+    installed = home / "arm64"
+    if installed.exists():
+        if not all((installed / name).is_file() for name in ("vda.qcow2", "vdb.qcow2", "machine.uuid")):
+            raise RuntimeError("Incomplete arm64 folder. Back it up and restore both disks and machine.uuid.")
+        return installed
+    src = home / "arm64.zip"
+    if not src.exists():
+        src = Path.home() / "storage/downloads" / ARM_ZIP
+    if not src.is_file():
+        raise RuntimeError("Download the specified LineageOS virtual machine ZIP and grant Termux storage access.")
+    if shutil.disk_usage(home).free < 3 * 1024**3:
+        raise RuntimeError("Free at least 3 GiB before importing. Allow more for user data.")
+    stage = home / ".arm64-import"
+    stage.mkdir(mode=0o700, exist_ok=True)
+    print("Checking ARM64 image digest", file=log)
+    with src.open("rb") as source:
+        digest = hashlib.sha256()
+        for block in iter(lambda: source.read(2**20), b""):
+            digest.update(block)
+        if not hmac.compare_digest(digest.hexdigest(), ARM_SHA256):
+            raise RuntimeError("Wrong ZIP or checksum mismatch. Use the pinned ARM64 download without modifying it.")
+        with zipfile.ZipFile(source) as archive:
+            for name, (length, expected) in ARM_DISKS.items():
+                print("Importing " + name, file=log)
+                member = archive.getinfo("LineageOS_on_arm64.utm/Data/" + name)
+                if member.file_size != length:
+                    raise RuntimeError("Disk size changed. Check the original download.")
+                disk_hash = hashlib.sha256()
+                with archive.open(member) as stream_in, (stage / name).open("wb") as stream_out:
+                    for block in iter(lambda: stream_in.read(2**20), b""):
+                        disk_hash.update(block)
+                        stream_out.write(block)
+                if not hmac.compare_digest(disk_hash.hexdigest(), expected):
+                    raise RuntimeError("Disk verification failed. The new image was not activated.")
+    optimize_first_boot(stage / "vda.qcow2")
+    (stage / "machine.uuid").write_text(str(uuid.uuid4()))
+    stage.rename(installed)
+    return installed
+
+
+def arm_args():
+    binary = shutil.which("qemu-system-aarch64")
+    if not binary:
+        raise RuntimeError("Install qemu-system-aarch64-headless and qemu-common in Termux.")
+    firmware = Path(os.environ.get("PREFIX", sys.prefix)) / "share/qemu"
+    code, template = firmware / "edk2-aarch64-code.fd", firmware / "edk2-arm-vars.fd"
+    if not (code.is_file() and template.is_file()):
+        # Debian/Ubuntu name the same class of AArch64 UEFI images AAVMF.
+        code = Path("/usr/share/AAVMF/AAVMF_CODE.fd")
+        template = code.with_name("AAVMF_VARS.fd")
+    if not (code.is_file() and template.is_file()):
+        raise RuntimeError("Missing AArch64 UEFI firmware. Install the qemu-common package in Termux.")
+    folder = prepare_arm()
+    variables = folder / "vars.fd"
+    if not variables.exists():
+        temp = folder / "vars.fd.new"
+        shutil.copyfile(template, temp)
+        temp.replace(variables)
+    identity = uuid.UUID((folder / "machine.uuid").read_text().strip())
+    net = "user,model=virtio-net-pci,mac=52:54:00:" + identity.bytes[-3:].hex(":")
+    return [binary, "-name", "PocketTwinArm", "-machine", "virt,gic-version=3",
+            "-accel", "tcg,thread=multi,tb-size=384", "-cpu", "max,pauth-impdef=on",
+            "-smp", "4", "-m", memory, "-uuid", str(identity),
+            "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+            "-drive", "if=pflash,format=raw,file=arm64/vars.fd",
+            "-drive", "if=none,id=a,file=arm64/vda.qcow2,format=qcow2",
+            "-device", "virtio-blk-pci,drive=a,bootindex=1",
+            "-drive", "if=none,id=b,file=arm64/vdb.qcow2,format=qcow2",
+            "-device", "virtio-blk-pci,drive=b",
+            "-device", "virtio-gpu-pci,xres=720,yres=1280", "-device", "virtio-rng-pci",
+            "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet",
+            "-nic", net if network == "on" else "none"]
+
+
+def x86_args():
     binary = shutil.which("qemu-system-x86_64")
     if not binary:
         raise RuntimeError("Install qemu-system-x86-64-headless in Termux.")
@@ -65,15 +173,48 @@ def start():
             "-smp", "2", "-m", memory, "-uuid", str(machine_id),
             "-vga", "std", "-usb", "-device", "usb-tablet",
             "-drive", "file=android.img,format=raw,if=ide,index=0",
-            "-nic", net if network == "on" else "none",
-            "-chardev", f"socket,id=control,fd={child.fileno()}",
-            "-mon", "chardev=control,mode=control", "-vnc", "none"]
+            "-nic", net if network == "on" else "none"]
     if boot == "cd":
         args.extend(["-cdrom", "android.iso", "-boot", "order=c,once=d"])
     else:
         args.extend(["-boot", "order=c"])
-    return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            pass_fds=(child.fileno(),))
+    return args
+
+
+def watch_boot(channel):
+    """Translate a few Android init markers to status codes. Do not retain guest output."""
+    global phase
+    with channel, channel.makefile("rb") as console:
+        for line in iter(lambda: console.readline(4096), b""):
+            if b"Linux version " in line or b"Kernel command line:" in line:
+                phase = b"K"
+            elif b"init: init first stage started" in line or b"init: Parsing file /system/" in line:
+                phase = b"I"
+            elif b"init: starting service 'zygote'" in line:
+                phase = b"Z"
+            elif b"init: Service 'zygote' (pid" in line:
+                phase = b"R"
+            elif b"sys.boot_completed=1" in line and b"processing action" in line:
+                phase = b"D"
+
+
+def start():
+    args = arm_args() if boot == "arm64" else x86_args()
+    args.extend(["-chardev", f"socket,id=control,fd={child.fileno()}",
+                 "-mon", "chardev=control,mode=control", "-vnc", "none"])
+    descriptors = [child.fileno()]
+    if boot == "arm64":
+        channel, serial = socket.socketpair()
+        descriptors.append(serial.fileno())
+        args.extend(["-chardev", f"socket,id=progress,fd={serial.fileno()}",
+                     "-serial", "chardev:progress"])
+        threading.Thread(target=watch_boot, args=(channel,), daemon=True).start()
+    try:
+        return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                pass_fds=descriptors)
+    finally:
+        if boot == "arm64":
+            serial.close()
 
 
 def receive(peer, count):
@@ -134,6 +275,14 @@ def serve(peer):
             if failure:
                 respond(peer, failure)
                 return
+            if command == b"S":
+                respond(peer, "OK")
+                peer.sendall((b"A" if boot == "arm64" else b"X") + (b"1" if network == "on" else b"0"))
+                return
+            if command == b"B":
+                respond(peer, "OK")
+                peer.sendall(phase if boot == "arm64" else b"-")
+                return
             with qmp_lock:
                 if command in (b"P", b"Q"):
                     execute("system_powerdown" if command == b"P" else "quit")
@@ -157,10 +306,11 @@ try:
     if "QMP" not in read_message():
         raise RuntimeError("No QEMU monitor.")
     execute("qmp_capabilities")
-except (RuntimeError, OSError, ValueError, EOFError) as error:
+except (RuntimeError, OSError, ValueError, EOFError, zipfile.BadZipFile, KeyError) as error:
     print(str(error), file=log)
     failure = str(error).partition("\n")[0][:220] or "QEMU did not start. Check ~/.pocket-twin/latest.log."
 try:
+    server.listen(4)
     started = time.monotonic()
     while True:
         if guest and guest.poll() is not None:

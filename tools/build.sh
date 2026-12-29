@@ -30,7 +30,7 @@ assemble() {
         flags+=(--debug-mode --rename-manifest-package org.gptenv.pockettwin.debug)
     fi
     "$bt/aapt2" link -I "$android" --manifest "$src/AndroidManifest.xml" -A "$src/assets" \
-        --version-code "$version" --version-name "0.1.$version" --replace-version \
+        --version-code "$version" --version-name "0.2.$version" --replace-version \
         --java "$dir/generated" -o "$dir/raw.apk" "${flags[@]}" "$temp/res.zip"
     find "$src/java" "$dir/generated" -name '*.java' -print0 | \
         xargs -0 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android" \

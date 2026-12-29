@@ -1,15 +1,15 @@
 # Pocket Twin
 
-An experimental Android app for two separate uses on a stock phone. Pick **Work space** for a second set of apps and accounts. Pick **Virtual machine** for a separate Android-x86 kernel, OS and disk. You can use either feature independently.
+An experimental Android app for two separate uses on a stock phone. Pick **Work space** for a second set of apps and accounts. Pick **Virtual machine** for a separate ARM64 Android or Android-x86 kernel, OS and disk. You can use either feature independently.
 
 | Capability | Android work profile | Local QEMU machine |
 | --- | --- | --- |
-| Android installation | Shares the Galaxy OS and installed app versions | Boots your own x86-64 ISO with a separate virtual disk |
+| Android installation | Shares the Galaxy OS and installed app versions | Imports a pinned ARM64 LineageOS VM or boots an Android-x86 ISO |
 | Identity | Separate Android user, accounts, app data and Android ID scope | Persistent guest UUID, virtual hardware and guest app data |
 | Play Store | Tries to enable the phone’s preinstalled Store and Google services | Depends on the guest image and Google certification |
-| Hardware | Android mediates device access through app permissions and policies | Emulated CPU, VGA, keyboard, USB tablet and optional virtual Ethernet |
+| Hardware | Android mediates device access through app permissions and policies | Emulated CPUs, VirtIO GPU or VGA, keyboard, USB tablet and optional Ethernet |
 | Background use | Both spaces run while the work profile is active | Termux hosts QEMU while the viewer is closed |
-| Cellular | Optional managed download to the physical phone on Android 15+ | Optional network sharing only. No cellular baseband |
+| Cellular | Optional managed download to the physical phone on Android 15+ | Outbound network sharing. A guest web form can prepare a call or text for review on the Galaxy. |
 
 There is **no new IMEI or independent cellular handset** here. IMEI 2 is part of the host’s cellular equipment. A guest UUID cannot register it as another phone. The VM has no SIM slot, eUICC, carrier voice, SMS, MMS, RCS, camera, microphone or audio passthrough. It does not impersonate a Samsung model. Use a separate carrier-approved phone or modem if independent network registration is required.
 
@@ -36,7 +36,39 @@ Inside a Pocket Twin work profile on Android 15 or later, **Work eSIM options** 
 
 **A real download can consume a one-use code, move a line, affect billing and restrict ordinary removal.** Use a spare line only after checking recovery with your carrier. Record the relevant subscription ID and carrier recovery process before changing anything. If necessary use the same work-side app to remove its managed subscription before deleting the profile. Removing a SIM profile does not cancel billing. If a request is interrupted, check SIM manager before retrying. The app keeps a short result message, never the activation code. No live eSIM was used in development.
 
-## Boot another Android installation
+## ARM64 Android on a Galaxy
+
+This experimental target uses the QEMU `virt` board, four virtual ARM CPUs, 720 × 1280 software graphics and UEFI. It runs via TCG on stock Android and has no KVM or hardware GPU acceleration. Even with an ARM host, first boot and app compilation can be very slow. Use the personal side. The two guest types use separate disks. Power down one before starting the other.
+
+1. Install [Termux](https://github.com/termux/termux-app#installation) from its official GitHub releases or F-Droid. In Termux run the commands below, then grant storage access if using Downloads.
+
+   ```sh
+   pkg update
+   pkg install python qemu-system-aarch64-headless qemu-common
+   mkdir -p ~/.pocket-twin ~/.termux
+   termux-setup-storage
+   ```
+
+2. Set `allow-external-apps = true` in `~/.termux/termux.properties` and run `termux-reload-settings`. In Pocket Twin choose **Virtual machine → Grant Termux access**. Grant this only to a build you trust. Command access allows reading and modifying your Termux files.
+3. Download the [ARM64 virtual machine ZIP](https://github.com/jqssun/android-lineage-qemu/releases/download/v2026.12.17/UTM-VM-lineage-24.0-20261217-jqssun-virtio_arm64only.zip) from [jqssun’s third-party LineageOS build](https://github.com/jqssun/android-lineage-qemu/releases/tag/v2026.12.17). The ZIP contains 1.12 GB of compressed VM files for VirtIO ARM64-only hardware. Google Play availability and certification are unverified. Consider the source before trusting it with accounts. Leave the ZIP intact under its original name in Downloads, or place it in Termux at `~/.pocket-twin/arm64.zip`. An ARM GSI alone or a Samsung firmware image cannot replace the VM.
+4. Choose **3 GiB** initially and **Start ARM64 Android**. The first run verifies the ZIP and the two disks, ignores the UTM settings and imports into `~/.pocket-twin/arm64/`. The ZIP SHA-256 is `0368b4352f31998647d48e1ddb6a907ac455fa4167751993f562070e669791a4`. These checks detect a different download. They do not establish the trustworthiness of the build.
+5. Leave at least 3 GiB free after the download and allow more for first boot and app data. The sparse user disk can grow to 16 GiB. Inspect `~/.pocket-twin/latest.log` in Termux for launch errors. **Leave** disconnects the display. **Reconnect to display** returns to the running guest. A second launch while a guest is active will reconnect to that guest.
+6. To back up, shut down Android, wait for QEMU to exit, then copy the entire `~/.pocket-twin/arm64` directory, including both disks, the firmware variables and machine UUID. The startup logic never reimports over this directory. A force stop can corrupt the guest.
+
+### What to expect during startup
+
+The importer selects **Advanced options → Mesa swrast graphics**, enables LineageOS’s low performance optimization and switches off the boot animation on a fresh copy. It checks the original ZIP, the original disks and the exact 1 KiB GRUB settings block before writing the settings. It never changes the downloaded ZIP or edits GRUB settings on an existing installation. The guest’s own boot menu provides the settings.
+
+Allow the boot menu to count down. A dark screen can last several minutes while Android prepares apps. Tap the startup indicator to hide it. It shows milestones inferred from Android’s serial console and disappears if Android reports boot completion. The app keeps only the current stage and discards the serial output. A repeating restart or a stalled screen can indicate that Android failed to finish booting. A network label or a successful console test alone cannot establish a working Android session.
+
+## Mobile data, calls and texts
+
+* Use **Galaxy SIM options → Open SIM settings** to choose your active data SIM on the Galaxy. Turn **Share internet on next boot** on before starting the VM. QEMU provides Ethernet through user-mode NAT for outbound TCP, UDP and DNS. The phone's selected route applies, including Wi-Fi, mobile data costs and any applicable VPN policy. The console label reports the VM's configuration. Check a website in the guest to test connectivity. There is no inbound port forwarding, carrier radio, dedicated mobile IP or direct access to SIM authentication. Networking is off by default.
+* To prepare a call or text, open the browser in a trusted, network-enabled guest and focus an empty address bar. Press **Phone → Type link** on the viewer toolbar, verify the URL begins with `http://10.0.2.2:`, then press **Enter**. A local form asks for a number and optional message. Only enter information you trust the guest to handle. The address uses QEMU's host loopback alias. VPN rules and browsers that block local HTTP can prevent it from loading.
+* Review the draft on the Galaxy. Open Phone or Messages, check the recipient, choose the active line there if offered, then explicitly call or send. The host app handles call audio, billing and incoming replies. The guest has no automatic access to calls, SMS, MMS, RCS, authentication codes or incoming audio. The app requests no call, SMS, contacts or microphone permissions. Use the physical phone directly for emergency calls.
+* The form listens on loopback at a random port for one request. The URL contains a random 128-bit token. The server stops after a valid submission, after three minutes, when the viewer pauses or when cancelled via **Phone**. Browser history can contain the expired URL. No request content is logged by Pocket Twin. The local connection is unencrypted. Do not enable it for an untrusted guest.
+
+## Android-x86 alternative
 
 This runs on the **personal** side. Android-x86 images can be old, unsupported or incompatible with ARM-only apps. Use a trusted image and check its checksum. Keep the VM offline for experimentation. Avoid sensitive logins. Software x86 emulation on ARM can be very slow and can drain the battery.
 
@@ -91,9 +123,11 @@ bash tools/publish.sh --sign
 
 This creates `gptenv/pocket-twin`, configures the signing secrets and pushes `main` without force. If the repo already exists, use its normal Git workflow. Run `bash tools/configure-signing.sh` independently to configure an existing repository. The key and password are stored privately under `$XDG_CONFIG_HOME/pocket-twin/signing`, defaulting to `~/.config/pocket-twin/signing`. Back them up securely. Protect write access to the repository and review workflow changes. A maintainer who can change the signing job could obtain the key.
 
-Every push or merge into `main` triggers **Android APKs**. It publishes two separate Actions artifacts containing the APK and SHA-256 for 30 days. The release job reads `POCKET_KEYSTORE_B64` and `POCKET_KEY_PASSWORD` on main. With neither it publishes an explicitly unsigned release. With just one it fails. The debug key is transient on a clean runner. The APKs are in **Actions → run → Artifacts**. They are not committed to source control.
+Every push or merge into `main` triggers **Android APKs**. New runs cancel older runs of the same workflow on that branch. It publishes two separate Actions artifacts containing the APK and SHA-256 for 30 days. The release job reads `POCKET_KEYSTORE_B64` and `POCKET_KEY_PASSWORD` on main. With neither it publishes an explicitly unsigned release. With just one it fails. The debug key is transient on a clean runner. The APKs are in **Actions → run → Artifacts**. They are not committed to source control.
 
-The third job runs `python3 tools/ci/console.py` with QEMU and the Android SDK. It starts from blank installer media and reboots from the same virtual disk, verifies a stable UUID, connects the production Java protocol client, receives non-black pixels into a host-only bitmap stand-in, reconnects and stops QEMU. It does not provision an Android profile, sign into Google or activate cellular service.
+The third job runs `python3 tools/ci/console.py` with both QEMU architectures, UEFI, qemu-img and the Android SDK. It checks the rejection of a bad ZIP, the console, reconnect, guest identities, configured network modes and local phone draft handling using blank disks, a host-only bitmap stand-in and sample data. This smoke test does not boot the full Android distribution, connect to a carrier, activate an eSIM or make calls.
+
+For a local test of the real import, set `POCKET_TWIN_ARM_ZIP` to the downloaded file's path and run `python3 tools/ci/console.py` with a few GiB free in the temporary directory. This uses disposable disks, checks the imported files with `qemu-img check` and relaunches without the ZIP. The standard Actions run does not download this third-party image.
 
 ### Platform references
 
