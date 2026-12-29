@@ -1,4 +1,5 @@
 """Exercise QEMU and the console. Optionally import a local release ZIP on first ARM boot."""
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -34,6 +35,9 @@ with tempfile.TemporaryDirectory() as temp:
         raise RuntimeError("ARM64 checksum rejection failed")
     invalid.unlink()
     full_image = os.environ.get("POCKET_TWIN_ARM_ZIP")
+    check_boot = os.environ.get("POCKET_TWIN_BOOT_TEST") == "1"
+    if check_boot and not full_image:
+        raise RuntimeError("Set POCKET_TWIN_ARM_ZIP to use the Android boot check")
     arm_uuid = None
     if full_image:
         (private / "arm64.zip").symlink_to(Path(full_image).resolve(strict=True))
@@ -41,23 +45,44 @@ with tempfile.TemporaryDirectory() as temp:
         arm.mkdir()
         arm_uuid = uuid.uuid4()
         (arm / "machine.uuid").write_text(str(arm_uuid))
-        for name in ("vda", "vdb"):
-            subprocess.run(["qemu-img", "create", "-f", "qcow2", arm / (name + ".qcow2"), "64M"], check=True)
+        for name, size in (("vda", "6G"), ("vdb", "64M")):
+            subprocess.run(["qemu-img", "create", "-f", "qcow2", arm / (name + ".qcow2"), size], check=True)
+        # One sector of build metadata on an otherwise empty sparse disk.
+        (arm / "props").write_bytes(b"""####################################
+# from generate-common-build-props
+# These properties identify this partition image.
+####################################
+ro.product.system.brand=VirtIO
+ro.product.system.device=virtio_arm64only
+ro.product.system.manufacturer=VirtIO
+ro.product.system.model=VirtIO arm64-only
+ro.product.system.name=lineage_virtio_arm64only
+ro.system.product.cpu.abilist=arm64-v8a
+ro.system.product.cpu.abilist32=
+ro.system.product.cpu.abilist64=arm64-v8a
+ro.system.build.date=Thu Dec 17 07:07""")
+        subprocess.run(["qemu-io", "-f", "qcow2", "-c", "write -s props 2215313408 512", "vda.qcow2"],
+                       cwd=arm, check=True)
+        base_hash = hashlib.sha256((arm / "vda.qcow2").read_bytes()).digest()
+    overlay_id = None
     for mode, online in (("cd", "off"), ("disk", "on"), ("arm64", "on"), ("arm64", "off")):
         print(f"Testing {mode}, network {online}", flush=True)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = str(sock.getsockname()[1])
         key = secrets.token_hex(32)
-        runtime = subprocess.Popen([sys.executable, "-c", script, port, mode, "1024", online],
+        full_boot = check_boot and mode == "arm64" and online == "on"
+        ram = "3072" if full_boot else "1024"
+        runtime = subprocess.Popen([sys.executable, "-c", script, port, mode, ram, online],
                                    stdin=subprocess.PIPE, env=env, start_new_session=True)
         try:
             runtime.stdin.write((key + "\n").encode())
             runtime.stdin.close()
             importing = bool(full_image and mode == "arm64")
             subprocess.run(["java", "-cp", temp + os.pathsep + str(sdk),
-                            "org.gptenv.pockettwin.ConsoleCheck", port, mode, online, str(importing)],
-                           env={**os.environ, "CHECK_KEY": key}, check=True, timeout=240 if importing else 60)
+                            "org.gptenv.pockettwin.ConsoleCheck", port, mode, online, str(importing), str(full_boot)],
+                           env={**os.environ, "CHECK_KEY": key}, check=True,
+                           timeout=1260 if full_boot else 240 if importing else 60)
             if runtime.wait(timeout=8):
                 raise RuntimeError("VM runtime failed")
             machine = uuid.UUID((private / "machine.uuid").read_text())
@@ -69,6 +94,13 @@ with tempfile.TemporaryDirectory() as temp:
                 if (arm_uuid is not None and identity != arm_uuid) or machine == identity or not (arm / "vars.fd").is_file():
                     raise RuntimeError("ARM64 identity or firmware state missing")
                 arm_uuid = identity
+                overlay = arm / "vda-display.qcow2"
+                if not full_image and hashlib.sha256((arm / "vda.qcow2").read_bytes()).digest() != base_hash:
+                    raise RuntimeError("Display settings modified the installed base")
+                if overlay_id is not None and overlay.stat().st_ino != overlay_id:
+                    raise RuntimeError("Display disk was replaced on restart")
+                overlay_id = overlay.stat().st_ino
+                subprocess.run(["qemu-img", "check", overlay], check=True)
                 if importing:
                     (private / "arm64.zip").unlink(missing_ok=True)
                     for name in ("vda", "vdb"):

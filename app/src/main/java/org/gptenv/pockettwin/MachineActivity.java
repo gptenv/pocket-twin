@@ -56,7 +56,9 @@ public final class MachineActivity extends Page {
         });
         LinearLayout arm = card("2   ARM64 Android");
         note(arm,"Experimental LineageOS VM from jqssun. It has no carrier radio. Google Play support is unverified. Install the runtime and allow Termux to read Downloads.");
-        commands(arm,"pkg install python qemu-system-aarch64-headless qemu-common\ntermux-setup-storage");
+        commands(arm,"pkg install python qemu-system-aarch64-headless qemu-common qemu-utils\ntermux-setup-storage");
+        note(arm,"Upgrading an existing VM? Shut it down and install qemu-utils in Termux. The next start prepares the graphics change on a separate disk layer. Keep the entire arm64 folder together.");
+        note(arm,"Tap Vulkan or Canvas in the viewer to change how the phone displays the VM. Both modes use the same guest graphics.");
         action(arm,"Get ARM64 ZIP  ·  1.12 GB",false,() -> open(new Intent(Intent.ACTION_VIEW,Uri.parse(IMAGE))));
         note(arm,"Keep the original ZIP in Downloads or copy it to ~/.pocket-twin/arm64.zip. Start ARM64 Android to verify and import. Keep at least 3 GiB free after downloading. First boot can take many minutes.");
         LinearLayout x86 = card("Alternative   /   x86-64");

@@ -87,7 +87,11 @@ final class Machine {
                 case 'F': return "Starting firmware";
                 case 'K': return "Starting the ARM64 kernel";
                 case 'I': return "Loading Android services";
-                case 'Z': return "Starting Android apps. The display can stay dark for several minutes.";
+                case 'A': return "Unpacking Android system components. First boot takes several minutes.";
+                case 'Z': return "Starting the Android runtime";
+                case 'G': return "Starting the guest display service";
+                case 'C': return "Preparing Android apps. The screen can stay dark for several minutes.";
+                case 'U': return "Loading Android interface resources";
                 case 'R': return "Android is restarting its app process";
                 default: return "";
             }
