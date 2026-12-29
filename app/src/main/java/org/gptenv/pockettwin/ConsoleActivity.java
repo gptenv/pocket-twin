@@ -23,6 +23,10 @@ import android.widget.TextView;
 
 public final class ConsoleActivity extends Page {
     private DisplayView display;
+    private FrameLayout frame;
+    private VulkanDisplay gpu;
+    private Button graphics;
+    private boolean useGpu;
     private TextView banner;
     private TextView progress;
     private Rfb session;
@@ -36,7 +40,7 @@ public final class ConsoleActivity extends Page {
         starting = getIntent().getBooleanExtra("starting",false);
         LinearLayout root = box(false);
         mount(root);
-        FrameLayout frame = new FrameLayout(this);
+        frame = new FrameLayout(this);
         frame.setBackgroundColor(0xff000000);
         root.addView(frame,new LinearLayout.LayoutParams(MATCH,0,1));
         display = new DisplayView();
@@ -63,6 +67,7 @@ public final class ConsoleActivity extends Page {
         strip.addView(keys);
         root.addView(strip,new LinearLayout.LayoutParams(MATCH,dp(58)));
         button(keys,"Leave",this::finish);
+        graphics = button(keys,"Display",this::graphicsOptions);
         button(keys,"Type",this::keyboard);
         button(keys,"Phone",this::phone);
         status = button(keys,"Network",this::networkInfo);
@@ -85,13 +90,21 @@ public final class ConsoleActivity extends Page {
         return button;
     }
 
-    @Override protected void onStart() { super.onStart(); if (!work) connect(); }
+    @Override protected void onStart() {
+        super.onStart();
+        if (!work) {
+            connect();
+            if (getSharedPreferences("viewer",MODE_PRIVATE).getBoolean("vulkan",true)) startGpu();
+            else graphics.setText("Canvas");
+        }
+    }
     @Override protected void onPause() {
         closeLink();
         super.onPause();
     }
     @Override protected void onStop() {
         watching = null;
+        if (!work) stopGpu();
         if (session != null) session.close();
         session = null;
         super.onStop();
@@ -107,6 +120,7 @@ public final class ConsoleActivity extends Page {
                 : starting ? "Starting QEMU in Termux…" : "Connecting to local display…");
         banner.setVisibility(View.VISIBLE);
         display.bitmap = null;
+        if (gpu != null) gpu.frame(null);
         display.invalidate();
         boolean wait = starting;
         starting = false;
@@ -130,6 +144,7 @@ public final class ConsoleActivity extends Page {
                         showStatus(this);
                     }
                     display.bitmap = bitmap;
+                    if (gpu != null) gpu.frame(bitmap);
                     banner.setVisibility(View.GONE);
                     display.postInvalidateOnAnimation();
                 });
@@ -142,6 +157,54 @@ public final class ConsoleActivity extends Page {
     }
     private Rfb.Screen current;
     private volatile Rfb.Screen watching;
+
+    private void graphicsOptions() {
+        new AlertDialog.Builder(this).setTitle("Display renderer")
+                .setMessage("Vulkan uses this phone’s GPU to scale and present frames. Canvas uses Android’s standard viewer. Guest apps still use virtual graphics. Refresh requests a new frame without rebooting.")
+                .setPositiveButton("Vulkan",(dialog,which) -> chooseGpu(true))
+                .setNegativeButton("Canvas",(dialog,which) -> chooseGpu(false))
+                .setNeutralButton("Refresh",(dialog,which) -> connect()).show();
+    }
+
+    private void chooseGpu(boolean enabled) {
+        getSharedPreferences("viewer",MODE_PRIVATE).edit().putBoolean("vulkan",enabled).apply();
+        stopGpu();
+        if (enabled) startGpu();
+    }
+
+    private void stopGpu() {
+        VulkanDisplay old = gpu;
+        gpu = null;
+        useGpu = false;
+        if (old != null) {
+            frame.removeView(old);
+            old.stop();
+        }
+        display.invalidate();
+        graphics.setText("Canvas");
+    }
+
+    private void startGpu() {
+        try {
+            VulkanDisplay layer = new VulkanDisplay(this,new VulkanDisplay.Listener() {
+                @Override public void ready(boolean active) {
+                    useGpu = active;
+                    graphics.setText(active ? "Vulkan" : "Display");
+                    display.invalidate();
+                }
+                @Override public void fallback() {
+                    stopGpu();
+                    toast("Vulkan unavailable. Switched to Canvas.");
+                }
+            });
+            gpu = layer;
+            frame.addView(layer,0,new FrameLayout.LayoutParams(MATCH,MATCH));
+            if (display.bitmap != null) layer.frame(display.bitmap);
+        } catch (LinkageError | RuntimeException unavailable) {
+            stopGpu();
+            toast("Vulkan unavailable. Using Canvas.");
+        }
+    }
 
     private void showStatus(Rfb.Screen target) {
         Machine machine = new Machine(this);
@@ -288,7 +351,7 @@ public final class ConsoleActivity extends Page {
             float w = b.getWidth()*scale, h=b.getHeight()*scale;
             float x=(getWidth()-w)/2, y=(getHeight()-h)/2;
             dst.set(x,y,x+w,y+h);
-            synchronized (b) { c.drawBitmap(b,null,dst,paint); }
+            if (!useGpu) synchronized (b) { c.drawBitmap(b,null,dst,paint); }
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {

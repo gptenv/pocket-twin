@@ -12,6 +12,7 @@ src=app/src/main
 mkdir -p out build
 temp=$(mktemp -d "$PWD/build/apk.XXXXXXXX")
 trap 'rm -rf "$temp"' EXIT
+bash tools/build-viewer.sh "$temp/lib"
 "$bt/aapt2" compile --dir "$src/res" -o "$temp/res.zip"
 
 sign() {
@@ -30,7 +31,7 @@ assemble() {
         flags+=(--debug-mode --rename-manifest-package org.gptenv.pockettwin.debug)
     fi
     "$bt/aapt2" link -I "$android" --manifest "$src/AndroidManifest.xml" -A "$src/assets" \
-        --version-code "$version" --version-name "0.2.$version" --replace-version \
+        --version-code "$version" --version-name "0.3.$version" --replace-version \
         --java "$dir/generated" -o "$dir/raw.apk" "${flags[@]}" "$temp/res.zip"
     find "$src/java" "$dir/generated" -name '*.java' -print0 | \
         xargs -0 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android" \
@@ -43,8 +44,10 @@ base = pathlib.Path(sys.argv[1])
 with zipfile.ZipFile(base / 'raw.apk', 'a', compression=zipfile.ZIP_DEFLATED) as apk:
     for path in sorted((base / 'dex').glob('classes*.dex')):
         apk.write(path, path.name)
+    for path in sorted((base.parent / 'lib').glob('*/*.so')):
+        apk.write(path, path.relative_to(base.parent).as_posix(), compress_type=zipfile.ZIP_STORED)
 PY
-    "$bt/zipalign" -f 4 "$dir/raw.apk" "$dir/aligned.apk"
+    "$bt/zipalign" -P 16 -f 4 "$dir/raw.apk" "$dir/aligned.apk"
     if [[ $variant == debug ]]; then
         export DEBUG_PASS=android
         if [[ ! -e build/debug.p12 ]]; then
@@ -64,7 +67,7 @@ PY
         cp "$dir/aligned.apk" "$dest"
         echo 'No production key supplied. Release APK is unsigned and cannot be installed yet.'
     fi
-    "$bt/zipalign" -c 4 "$dest"
+    "$bt/zipalign" -c -P 16 4 "$dest"
     (cd out && sha256sum "$(basename "$dest")" > "$(basename "$dest").sha256")
     echo "Built $dest"
 }
