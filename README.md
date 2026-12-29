@@ -15,7 +15,7 @@ There is **no new IMEI or independent cellular handset** here. IMEI 2 is part of
 
 ## Start with the APK
 
-Requires Android 12 or later. Built with Android SDK 36 and Java 21. No root, ADB, Google credentials or Termux are required to open the app. Only the VM needs Termux.
+Requires Android 12 or later. Built with Android SDK 36, NDK r28c and Java 21. No root, ADB, Google credentials or Termux are required to open the app. Only the VM needs Termux.
 
 Use `pocket-twin-debug.apk` for an initial look. Its application ID is `org.gptenv.pockettwin.debug`. A fresh CI runner creates a different debug signing key, so Android can reject an in-place update. **Choose a stable signed release before entrusting it with persistent managed data or an eSIM.** The release ID is `org.gptenv.pockettwin`. An APK marked `unsigned` cannot be installed until signed. Avoid putting both builds in control of the same Termux directory.
 
@@ -38,13 +38,13 @@ Inside a Pocket Twin work profile on Android 15 or later, **Work eSIM options** 
 
 ## ARM64 Android on a Galaxy
 
-This experimental target uses the QEMU `virt` board, four virtual ARM CPUs, 720 × 1280 software graphics and UEFI. It runs via TCG on stock Android and has no KVM or hardware GPU acceleration. Even with an ARM host, first boot and app compilation can be very slow. Use the personal side. The two guest types use separate disks. Power down one before starting the other.
+This experimental target uses the QEMU `virt` board, four virtual ARM CPUs, 720 × 1280 software graphics and UEFI. Guest apps use TCG and Mesa software graphics. The viewer can use the host GPU to present their frames. Even with an ARM host, first boot and app compilation can be very slow. Use the personal side. The two guest types use separate disks. Power down one before starting the other.
 
 1. Install [Termux](https://github.com/termux/termux-app#installation) from its official GitHub releases or F-Droid. In Termux run the commands below, then grant storage access if using Downloads.
 
    ```sh
    pkg update
-   pkg install python qemu-system-aarch64-headless qemu-common
+   pkg install python qemu-system-aarch64-headless qemu-common qemu-utils
    mkdir -p ~/.pocket-twin ~/.termux
    termux-setup-storage
    ```
@@ -53,11 +53,27 @@ This experimental target uses the QEMU `virt` board, four virtual ARM CPUs, 720 
 3. Download the [ARM64 virtual machine ZIP](https://github.com/jqssun/android-lineage-qemu/releases/download/v2026.12.17/UTM-VM-lineage-24.0-20261217-jqssun-virtio_arm64only.zip) from [jqssun’s third-party LineageOS build](https://github.com/jqssun/android-lineage-qemu/releases/tag/v2026.12.17). The ZIP contains 1.12 GB of compressed VM files for VirtIO ARM64-only hardware. Google Play availability and certification are unverified. Consider the source before trusting it with accounts. Leave the ZIP intact under its original name in Downloads, or place it in Termux at `~/.pocket-twin/arm64.zip`. An ARM GSI alone or a Samsung firmware image cannot replace the VM.
 4. Choose **3 GiB** initially and **Start ARM64 Android**. The first run verifies the ZIP and the two disks, ignores the UTM settings and imports into `~/.pocket-twin/arm64/`. The ZIP SHA-256 is `0368b4352f31998647d48e1ddb6a907ac455fa4167751993f562070e669791a4`. These checks detect a different download. They do not establish the trustworthiness of the build.
 5. Leave at least 3 GiB free after the download and allow more for first boot and app data. The sparse user disk can grow to 16 GiB. Inspect `~/.pocket-twin/latest.log` in Termux for launch errors. **Leave** disconnects the display. **Reconnect to display** returns to the running guest. A second launch while a guest is active will reconnect to that guest.
-6. To back up, shut down Android, wait for QEMU to exit, then copy the entire `~/.pocket-twin/arm64` directory, including both disks, the firmware variables and machine UUID. The startup logic never reimports over this directory. A force stop can corrupt the guest.
+6. To back up, shut down Android, wait for QEMU to exit, then copy the entire `~/.pocket-twin/arm64` directory, including the base, display overlay, user disk, firmware variables and machine UUID. The startup logic never reimports over this directory. A force stop can corrupt the guest.
+
+### Upgrading a black-screen ARM64 installation
+
+1. Shut down the guest and wait for QEMU to exit. **Leave** only closes the viewer. Back up the whole ARM64 folder if it contains important data.
+2. Install the APK signed by the same key. In Termux run `pkg install qemu-utils`. Keep the original disks and UUID in place.
+3. Choose **Start ARM64 Android**. A running VM still uses the old launch settings until its next cold start. Let the boot menu count down. App compilation on the first boot can take several minutes.
+
+### Display settings
+
+The toolbar shows **Vulkan** after the phone presents its first Vulkan frame. Tap the renderer button to switch to **Canvas** or back to **Vulkan**. The choice persists and applies to either guest architecture. **Refresh** reconnects the viewer and requests a full frame. Use it if an image gets stuck after returning from another app.
+
+Vulkan uploads the decoded RGBA screen, scales it to fit and presents it on the phone. If the GPU, surface or swapchain is incompatible, the viewer falls back to Canvas. Guest apps still render on the emulated CPU. This build provides no Vulkan device passthrough and makes no promise of faster 3D games or app startup. The NPU is used for neural network inference on supported phones and is outside the display path.
 
 ### What to expect during startup
 
 The importer selects **Advanced options → Mesa swrast graphics**, enables LineageOS’s low performance optimization and switches off the boot animation on a fresh copy. It checks the original ZIP, the original disks and the exact 1 KiB GRUB settings block before writing the settings. It never changes the downloaded ZIP or edits GRUB settings on an existing installation. The guest’s own boot menu provides the settings.
+
+The first start on this version uses `qemu-img` and `qemu-io` to create a separate persistent copy-on-write disk, `vda-display.qcow2`. It uses `vda.qcow2` as a relative backing file. The graphics change writes one 512-byte sector on the new layer. Pocket Twin matches the exact SHA-256 of the pinned image’s system property header and verifies the result before activating the layer. This keeps the original disk intact. QEMU continues to write user data to `vdb.qcow2`. Keep all three files together. Subsequent system writes go to the overlay, so deleting it can lose state.
+
+SurfaceFlinger compiles shaders on demand. At 720 × 1280, 320 dpi gives Android a phone-sized 360 × 640 dp display. The guest keeps its long emulation timeouts with normal windowing support. This avoids the System UI failure when desktop mode requests freeform windows under the low-RAM profile.
 
 Allow the boot menu to count down. A dark screen can last several minutes while Android prepares apps. Tap the startup indicator to hide it. It shows milestones inferred from Android’s serial console and disappears if Android reports boot completion. The app keeps only the current stage and discards the serial output. A repeating restart or a stalled screen can indicate that Android failed to finish booting. A network label or a successful console test alone cannot establish a working Android session.
 
@@ -109,11 +125,11 @@ The guest can remain active after switching to other apps as long as Android kee
 On Linux, install JDK 21, Python 3, the Android command-line tools and the following SDK components. Set `ANDROID_HOME` and put the JDK tools on PATH.
 
 ```sh
-sdkmanager "platforms;android-36" "build-tools;36.0.0"
+sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
 bash tools/build.sh
 ```
 
-The script uses AAPT2, javac, D8, zipalign and apksigner. It writes both variants and SHA-256 files to `out/`. Use `bash tools/build.sh debug` or `bash tools/build.sh release` to select one. `VERSION_CODE` defaults to 1. For local signed production builds set `POCKET_KEYSTORE` to a PKCS12 file with alias `pockettwin` and export `POCKET_KEY_PASSWORD` with the matching store and key password. Keep both outside the repository.
+The script uses NDK Clang, AAPT2, javac, D8, zipalign and apksigner. It packages uncompressed, 16 KiB aligned Vulkan libraries for arm64-v8a, armeabi-v7a, x86 and x86_64. It writes both variants and SHA-256 files to `out/`. Use `bash tools/build.sh debug` or `bash tools/build.sh release` to select one. `VERSION_CODE` defaults to 1. For local signed production builds set `POCKET_KEYSTORE` to a PKCS12 file with alias `pockettwin` and export `POCKET_KEY_PASSWORD` with the matching store and key password. Keep both outside the repository.
 
 To create the intended **public** repository from the extracted source directory, use an authenticated GitHub CLI with organization repository creation, workflow push and Actions secret permissions. The signing option requires OpenSSL and keytool. Review the scripts first.
 
@@ -125,9 +141,11 @@ This creates `gptenv/pocket-twin`, configures the signing secrets and pushes `ma
 
 Every push or merge into `main` triggers **Android APKs**. New runs cancel older runs of the same workflow on that branch. It publishes two separate Actions artifacts containing the APK and SHA-256 for 30 days. The release job reads `POCKET_KEYSTORE_B64` and `POCKET_KEY_PASSWORD` on main. With neither it publishes an explicitly unsigned release. With just one it fails. The debug key is transient on a clean runner. The APKs are in **Actions → run → Artifacts**. They are not committed to source control.
 
-The third job runs `python3 tools/ci/console.py` with both QEMU architectures, UEFI, qemu-img and the Android SDK. It checks the rejection of a bad ZIP, the console, reconnect, guest identities, configured network modes and local phone draft handling using blank disks, a host-only bitmap stand-in and sample data. This smoke test does not boot the full Android distribution, connect to a carrier, activate an eSIM or make calls.
+The third job runs `python3 tools/ci/console.py` with both QEMU architectures, UEFI, qemu-img, qemu-io and the Android SDK. It also runs a headless Vulkan swapchain test with Mesa and checks five frames of different sizes and orientations. It checks the rejection of a bad ZIP, the console, reconnect, guest identities, configured network modes and local phone draft handling using sparse test disks with a single fixture sector, a host-only bitmap stand-in and sample data. It checks that the original disk remains unchanged and the display layer survives a restart. This smoke test does not boot the full Android distribution, connect to a carrier, activate an eSIM or make calls.
 
 For a local test of the real import, set `POCKET_TWIN_ARM_ZIP` to the downloaded file's path and run `python3 tools/ci/console.py` with a few GiB free in the temporary directory. This uses disposable disks, checks the imported files with `qemu-img check` and relaunches without the ZIP. The standard Actions run does not download this third-party image.
+
+For a longer local regression test, also set `POCKET_TWIN_BOOT_TEST=1`. This boots the 3 GiB ARM64 guest with user-mode networking, waits up to 20 minutes for Android’s boot-complete signal and checks actual viewer pixels. Set `POCKET_TWIN_SCREENSHOT` to a new PNG path to inspect the frame. A pass establishes that a nonblank image reached the Java console after Android boot. Verify the launcher and input separately. The host-side checks cannot validate the graphics driver on a particular phone.
 
 ### Platform references
 

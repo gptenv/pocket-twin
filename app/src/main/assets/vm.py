@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -117,6 +118,61 @@ def prepare_arm():
     return installed
 
 
+def display_disk(folder):
+    """Put the graphics fix on a persistent overlay, preserving the installed system disk."""
+    target = folder / "vda-display.qcow2"
+    if target.is_file():
+        return target.name
+    if not all(shutil.which(tool) for tool in ("qemu-img", "qemu-io")):
+        raise RuntimeError("Run 'pkg install qemu-utils' in Termux, then start ARM64 Android again.")
+    # Logical sector containing the /system/build.prop comment header in this
+    # exact build. Refuse other images. Never use a raw offset into a live qcow2.
+    offset = 2215313408
+    before = "79f8e2a8b99d45842233235c05c2a9fe664e9fe10edff62fb26a8dc3d03f1485"
+    after = "96b6acd9769904bc745cb04c9f835fdde68a5cc2fe14bff1e359c1bea8f911f7"
+    print("Preparing ARM64 display overlay", file=log)
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".display-") as temp:
+        patch = Path(temp.name)
+        overlay = patch.with_suffix(".qcow2")
+
+        def run(*args):
+            try:
+                subprocess.run(args, cwd=folder, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                               check=True, timeout=30)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError("Could not prepare the ARM64 display. Check ~/.pocket-twin/latest.log.") from exc
+
+        def sector(name):
+            run("qemu-img", "convert", "-O", "raw", "--image-opts",
+                f"driver=raw,offset={offset},size=512,file.driver=qcow2,file.file.driver=file,"
+                f"file.file.filename={name}", patch.name)
+            return patch.read_bytes()
+
+        original = sector("vda.qcow2")
+        if hashlib.sha256(original).hexdigest() != before:
+            raise RuntimeError("Unrecognized ARM64 system build. Display patch skipped. Original disks unchanged.")
+        # Compile shaders on demand. A tablet-size layout triggers freeform
+        # window requests that crash SystemUI in this image's low-RAM mode.
+        # Keep the longer boot timeouts and use normal phone window management.
+        settings = (b"service.sf.prime_shader_cache=false\n"
+                    b"ro.sf.lcd_density=320\n"
+                    b"ro.config.low_ram=false\n")
+        header = original.index(b"ro.product.system.brand=")
+        updated = settings.ljust(header - 1, b"#") + b"\n" + original[header:]
+        if hashlib.sha256(updated).hexdigest() != after:
+            raise RuntimeError("Unexpected ARM64 display settings.")
+        patch.write_bytes(updated)
+        try:
+            run("qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", "vda.qcow2", overlay.name)
+            run("qemu-io", "-f", "qcow2", "-c", f"write -s {patch.name} {offset} 512", overlay.name)
+            if sector(overlay.name) != updated:
+                raise RuntimeError("ARM64 display verification failed. Original disks unchanged.")
+            overlay.rename(target)
+        finally:
+            overlay.unlink(missing_ok=True)
+    return target.name
+
+
 def arm_args():
     binary = shutil.which("qemu-system-aarch64")
     if not binary:
@@ -130,6 +186,7 @@ def arm_args():
     if not (code.is_file() and template.is_file()):
         raise RuntimeError("Missing AArch64 UEFI firmware. Install the qemu-common package in Termux.")
     folder = prepare_arm()
+    system = display_disk(folder)
     variables = folder / "vars.fd"
     if not variables.exists():
         temp = folder / "vars.fd.new"
@@ -142,7 +199,7 @@ def arm_args():
             "-smp", "4", "-m", memory, "-uuid", str(identity),
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", "if=pflash,format=raw,file=arm64/vars.fd",
-            "-drive", "if=none,id=a,file=arm64/vda.qcow2,format=qcow2",
+            "-drive", f"if=none,id=a,file=arm64/{system},format=qcow2",
             "-device", "virtio-blk-pci,drive=a,bootindex=1",
             "-drive", "if=none,id=b,file=arm64/vdb.qcow2,format=qcow2",
             "-device", "virtio-blk-pci,drive=b",
@@ -190,8 +247,16 @@ def watch_boot(channel):
                 phase = b"K"
             elif b"init: init first stage started" in line or b"init: Parsing file /system/" in line:
                 phase = b"I"
+            elif b"apexd: Decompressing/system/apex/" in line and phase == b"I":
+                phase = b"A"
             elif b"init: starting service 'zygote'" in line:
                 phase = b"Z"
+            elif b"init: starting service 'surfaceflinger'" in line and phase == b"Z":
+                phase = b"G"
+            elif b"init: starting service 'artd'" in line and phase in (b"G", b"Z"):
+                phase = b"C"
+            elif b"init: starting service 'idmap2d'" in line and phase in (b"G", b"C"):
+                phase = b"U"
             elif b"init: Service 'zygote' (pid" in line:
                 phase = b"R"
             elif b"sys.boot_completed=1" in line and b"processing action" in line:
