@@ -14,6 +14,8 @@ import java.io.IOException;
 import java.net.Socket;
 
 public final class MachineActivity extends Page {
+    private static final String IMAGE = "https://github.com/jqssun/android-lineage-qemu/releases/download/"
+            + "v2026.12.17/UTM-VM-lineage-24.0-20261217-jqssun-virtio_arm64only.zip";
     private Spinner ram;
     private CheckBox network;
     private Machine engine;
@@ -23,36 +25,46 @@ public final class MachineActivity extends Page {
         if (work) { finish(); return; }
         engine = new Machine(this);
         page("PERSONAL  /  QEMU","Virtual machine");
-        LinearLayout vm = card("Android  •  x86-64");
-        note(vm,"2 virtual CPUs   /   16 GiB sparse disk\nSoftware emulation can be slow and hot. No SIM, Play certification or hardware passthrough.");
+        LinearLayout vm = card("Boot options");
+        note(vm,"Choose one guest at a time. Each has its own storage. Shut down before switching. Software emulation can be slow and hot.");
         note(vm,"Guest memory");
         ram = new Spinner(this);
         ram.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"1 GiB","2 GiB","3 GiB"}));
-        ram.setSelection(1);
+                new String[]{"1 GiB","2 GiB","3 GiB","4 GiB"}));
+        ram.setSelection(2);
         vm.addView(ram,new LinearLayout.LayoutParams(MATCH,dp(48)));
         network = new CheckBox(this);
         network.setText("Share internet on next boot");
         network.setTextColor(INK);
         vm.addView(network);
-        note(vm,"Networking lets guest apps use the Galaxy’s connection, including metered data and reachable local devices.");
-        action(vm,"Boot installed system",true,() -> boot(false));
-        action(vm,"Start from installer ISO",false,() -> confirm("Boot installation media?",
-                "This exposes the existing virtual disk to the installer. Formatting the guest disk erases guest files. Use a trusted ISO and back up your guest first.",
-                "Boot ISO",() -> boot(true)));
+        note(vm,"Guest apps can use your phone’s Wi-Fi or metered mobile data and reach local services. The phone controls which SIM provides data.");
+        action(vm,"Start ARM64 Android",true,() -> boot("arm64"));
+        action(vm,"Galaxy SIM options",false,() -> go(LineActivity.class));
+        action(vm,"Boot x86 disk",false,() -> boot("disk"));
         action(vm,"Reconnect to display",false,() -> go(ConsoleActivity.class));
-        LinearLayout setup = card("First boot");
-        note(setup,"Install and open Termux from F-Droid or its official GitHub releases. In Termux, install the runtime and create a private folder.");
-        commands(setup,"pkg install python qemu-system-x86-64-headless\nmkdir -p ~/.pocket-twin ~/.termux");
-        note(setup,"Place a trusted BIOS-compatible Android-x86 ISO at ~/.pocket-twin/android.iso. Set the following in ~/.termux/termux.properties and run termux-reload-settings.");
+        LinearLayout setup = card("1   Termux access");
+        note(setup,"Install and open Termux from F-Droid or its official GitHub releases. In Termux, create the folders.");
+        commands(setup,"mkdir -p ~/.pocket-twin ~/.termux");
+        note(setup,"Set the following in ~/.termux/termux.properties and run termux-reload-settings.");
         commands(setup,"allow-external-apps = true");
-        note(setup,"Grant command access only if you trust this build. The permission allows running code with access to your Termux files. The installer runs on the virtual disk.");
+        note(setup,"Grant command access only if you trust this build. It allows running code with access to your Termux files.");
         action(setup,"Grant Termux access",false,this::permit);
         action(setup,"Open Termux",false,() -> {
             Intent target = getPackageManager().getLaunchIntentForPackage("com.termux");
             if (target == null) toast("Install Termux in the personal space first.");
             else open(target);
         });
+        LinearLayout arm = card("2   ARM64 Android");
+        note(arm,"Experimental LineageOS VM from jqssun. It has no carrier radio. Google Play support is unverified. Install the runtime and allow Termux to read Downloads.");
+        commands(arm,"pkg install python qemu-system-aarch64-headless qemu-common\ntermux-setup-storage");
+        action(arm,"Get ARM64 ZIP  ·  1.12 GB",false,() -> open(new Intent(Intent.ACTION_VIEW,Uri.parse(IMAGE))));
+        note(arm,"Keep the original ZIP in Downloads or copy it to ~/.pocket-twin/arm64.zip. Start ARM64 Android to verify and import. Keep at least 3 GiB free after downloading. First boot can take many minutes.");
+        LinearLayout x86 = card("Alternative   /   x86-64");
+        commands(x86,"pkg install python qemu-system-x86-64-headless");
+        note(x86,"Copy a BIOS-compatible Android-x86 ISO to ~/.pocket-twin/android.iso. The installer sees the x86 disk only.");
+        action(x86,"Start x86 installer ISO",false,() -> confirm("Boot installation media?",
+                "Formatting the x86 disk erases its guest files. Use a trusted ISO and back up your guest first.",
+                "Boot ISO",() -> boot("cd")));
         LinearLayout stop = card("Power");
         note(stop,"Closing the display leaves the guest running in Termux. Power down inside Android where possible. Android can stop Termux under memory or battery pressure.");
         action(stop,"Send power button",false,() -> power('P'));
@@ -79,13 +91,17 @@ public final class MachineActivity extends Page {
                     "App info",() -> open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                             Uri.parse("package:"+getPackageName()))));
     }
-    private void boot(boolean cd) {
+    private void boot(String mode) {
+        if (mode.equals("arm64") && ram.getSelectedItemPosition() < 1) {
+            toast("Choose at least 2 GiB for ARM64."); return;
+        }
         if (checkSelfPermission(Machine.PERMISSION) != PackageManager.PERMISSION_GRANTED) {
             permit(); return;
         }
         try {
-            engine.start(this,cd,1024 * (ram.getSelectedItemPosition()+1),network.isChecked());
-            open(new Intent(this,ConsoleActivity.class).putExtra("starting",true));
+            engine.start(this,mode,1024 * (ram.getSelectedItemPosition()+1),network.isChecked());
+            open(new Intent(this,ConsoleActivity.class).putExtra("starting",true)
+                    .putExtra("import",mode.equals("arm64")));
         } catch (IOException | RuntimeException e) {
             toast("Couldn’t run Termux. Check installation, permission and external apps setting.");
         }

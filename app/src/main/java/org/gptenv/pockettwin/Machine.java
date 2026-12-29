@@ -45,7 +45,7 @@ final class Machine {
         }
     }
 
-    void start(Context c,boolean cd,int ram,boolean online) throws IOException {
+    void start(Context c,String boot,int ram,boolean online) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (InputStream script = c.getAssets().open("vm.py")) {
             byte[] buf = new byte[4096];
@@ -55,7 +55,7 @@ final class Machine {
         StringBuilder token = new StringBuilder();
         for (byte b : key) token.append(String.format(java.util.Locale.US,"%02x",b & 255));
         String[] arguments = {"-c",bytes.toString("UTF-8"),Integer.toString(port),
-                cd ? "cd" : "disk",Integer.toString(ram),online ? "on" : "off"};
+                boot,Integer.toString(ram),online ? "on" : "off"};
         Intent request = new Intent(CALL).setClassName("com.termux","com.termux.app.RunCommandService")
                 .putExtra(CALL+"_PATH","/data/data/com.termux/files/usr/bin/python")
                 .putExtra(CALL+"_ARGUMENTS",arguments)
@@ -67,6 +67,31 @@ final class Machine {
 
     static final class Rejected extends IOException {
         Rejected(String reason) { super(reason); }
+    }
+
+    String status() throws IOException {
+        try (Socket socket = new Socket()) {
+            attach(socket,'S');
+            DataInputStream input = new DataInputStream(socket.getInputStream());
+            char arch = (char)input.readUnsignedByte();
+            char net = (char)input.readUnsignedByte();
+            if ((arch != 'A' && arch != 'X') || (net != '0' && net != '1')) throw new IOException();
+            return (arch == 'A' ? "ARM64" : "x86-64") + (net == '1' ? " · NAT on" : " · Offline");
+        }
+    }
+
+    String bootProgress() throws IOException {
+        try (Socket socket = new Socket()) {
+            attach(socket,'B');
+            switch (socket.getInputStream().read()) {
+                case 'F': return "Starting firmware";
+                case 'K': return "Starting the ARM64 kernel";
+                case 'I': return "Loading Android services";
+                case 'Z': return "Starting Android apps. The display can stay dark for several minutes.";
+                case 'R': return "Android is restarting its app process";
+                default: return "";
+            }
+        }
     }
 
     // The runtime hands the authenticated display socket to QEMU directly.

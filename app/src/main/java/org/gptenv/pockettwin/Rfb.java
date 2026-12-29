@@ -38,7 +38,11 @@ final class Rfb implements Closeable {
     }
 
     void run(boolean starting) {
-        int tries = starting ? 48 : 6;
+        run(starting,false);
+    }
+
+    void run(boolean starting, boolean importing) {
+        int tries = starting ? (importing ? 450 : 48) : 6;
         for (int i = 0; i < tries && !closed; i++) {
             boolean opened = false;
             try (Socket client = new Socket()) {
