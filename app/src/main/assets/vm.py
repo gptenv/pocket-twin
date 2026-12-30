@@ -10,6 +10,7 @@ import secrets
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,8 @@ ready = threading.Event()
 stopped = threading.Event()
 display = Path("display-" + secrets.token_hex(8) + ".sock")
 named_display = False
+touch_available = False
+touch_lock = threading.Lock()
 guest = None
 failure = None
 phase = b"F"
@@ -281,8 +284,19 @@ def watch_boot(channel):
 
 
 def start():
-    global named_display
+    global named_display, touch_available
     args = arm_args() if boot == "arm64" else x86_args()
+    # Older QEMU builds lack the multi-touch PCI device. Retain the USB
+    # tablet for firmware menus, mouse use and distributions without its driver.
+    try:
+        devices = subprocess.run([args[0], "-device", "help"], capture_output=True,
+                                 timeout=15, check=True)
+        touch_available = b'"virtio-multitouch-pci"' in devices.stdout + devices.stderr
+    except (OSError, subprocess.SubprocessError):
+        touch_available = False
+    if touch_available:
+        args.extend(["-device", "virtio-multitouch-pci", "-device", "virtio-keyboard-pci"])
+        print("Virtual multitouch screen enabled", file=log)
     progress("Starting QEMU and waiting for its monitor")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
@@ -409,6 +423,116 @@ def relay_display(peer):
                 (screen if source is peer else peer).sendall(block)
 
 
+def touch_events(old, new):
+    def event(kind, slot, tracking, axis="x", value=0):
+        return {"type": "mtt", "data": {"type": kind, "slot": slot,
+                "tracking-id": tracking, "axis": axis, "value": value}}
+    events = [event("end", slot, -1) for slot in sorted(old.keys() - new.keys())]
+    for slot, (x, y) in sorted(new.items()):
+        if old.get(slot) == (x, y):
+            continue
+        events.extend([event("update" if slot in old else "begin", slot, slot + 1),
+                       event("data", slot, slot + 1, "x", x),
+                       event("data", slot, slot + 1, "y", y)])
+    return events
+
+
+def touch_session(peer):
+    # One authenticated controller at a time. Each frame is the entire set
+    # of fingers currently touching the screen, including an empty release.
+    if not touch_lock.acquire(timeout=2):
+        respond(peer, "The touchscreen is already connected. Reconnect the viewer.")
+        return
+    previous = {}
+    mouse_mask = 0
+    mouse_x = mouse_y = 0
+    mouse_selected = False
+
+    def mouse_events(x, y, mask, old, wheel=0):
+        events = [{"type": "abs", "data": {"axis": "x", "value": x}},
+                  {"type": "abs", "data": {"axis": "y", "value": y}}]
+        for bit, name in ((1, "left"), (2, "middle"), (4, "right")):
+            if (mask ^ old) & bit:
+                events.append({"type": "btn", "data": {"button": name, "down": bool(mask & bit)}})
+        for _ in range(abs(wheel)):
+            for down in (True, False):
+                events.append({"type": "btn", "data": {"button": "wheel-up" if wheel > 0 else "wheel-down", "down": down}})
+        return events
+
+    try:
+        respond(peer, "OK")
+        peer.sendall(b"1" if touch_available else b"0")
+        peer.settimeout(None)
+        while True:
+            count = receive(peer, 1)[0]
+            if count == 17:
+                mask, x, y, wheel = struct.unpack(">BHHb", receive(peer, 6))
+                if mask > 7 or x > 32767 or y > 32767 or abs(wheel) > 12:
+                    raise ValueError("Invalid mouse packet")
+                try:
+                    with qmp_lock:
+                        # In some QEMU versions the multitouch device accepts
+                        # button events too. Select the tablet before sending
+                        # mouse events so clicks and coordinates reach one device.
+                        if not mouse_selected or (mask and not mouse_mask):
+                            mice = execute("query-mice")
+                            tablet = next((m for m in mice if m["absolute"]), None)
+                            if tablet is None:
+                                raise RuntimeError("No absolute pointing device")
+                            execute("human-monitor-command", {"command-line": f"mouse_set {tablet['index']}"})
+                            mouse_selected = True
+                        execute("input-send-event", {"events": mouse_events(x, y, mask, mouse_mask, wheel)})
+                    mouse_mask, mouse_x, mouse_y = mask, x, y
+                    peer.sendall(b"1")
+                except RuntimeError:
+                    peer.sendall(b"0")
+                continue
+            if 11 <= count <= 16:
+                keys = {11: ["ac_back"], 12: ["ac_home"], 13: ["alt", "tab"],
+                        14: ["volumeup"], 15: ["volumedown"], 16: ["power"]}[count]
+                try:
+                    with qmp_lock:
+                        execute("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys],
+                                             "hold-time": 60})
+                    peer.sendall(b"1")
+                except RuntimeError:
+                    peer.sendall(b"0")
+                continue
+            if count > 10:
+                raise ValueError("Invalid touchscreen contact count")
+            frame = {}
+            for slot, x, y in struct.iter_unpack(">BHH", receive(peer, count * 5)):
+                if slot >= 10 or slot in frame or x > 32767 or y > 32767:
+                    raise ValueError("Invalid touchscreen contact")
+                frame[slot] = (x, y)
+            events = touch_events(previous, frame)
+            if not touch_available and count:
+                peer.sendall(b"0")
+                continue
+            if events:
+                try:
+                    with qmp_lock:
+                        execute("input-send-event", {"events": events})
+                except RuntimeError:
+                    # Firmware or a guest without an active input driver.
+                    peer.sendall(b"0")
+                    continue
+            previous = frame
+            peer.sendall(b"1")
+    finally:
+        try:
+            if previous:
+                with qmp_lock:
+                    execute("input-send-event", {"events": touch_events(previous, {})})
+            if mouse_mask:
+                with qmp_lock:
+                    execute("input-send-event", {"events": mouse_events(mouse_x, mouse_y, 0, mouse_mask)})
+        except (RuntimeError, OSError, EOFError):
+            pass
+        finally:
+            touch_lock.release()
+
+
 def serve(peer):
     try:
         with peer:
@@ -427,6 +551,9 @@ def serve(peer):
                 return
             if command == b"V":
                 relay_display(peer)
+                return
+            if command == b"T":
+                touch_session(peer)
                 return
             if command == b"S":
                 respond(peer, "OK")
