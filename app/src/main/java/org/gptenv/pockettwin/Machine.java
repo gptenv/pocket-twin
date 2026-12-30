@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.function.Consumer;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -61,6 +62,7 @@ final class Machine {
                 .putExtra(CALL+"_ARGUMENTS",arguments)
                 .putExtra(CALL+"_STDIN",token.toString() + "\n")
                 .putExtra(CALL+"_WORKDIR","/data/data/com.termux/files/home")
+                .putExtra(CALL+"_PENDING_INTENT",LaunchResult.begin(c))
                 .putExtra(CALL+"_BACKGROUND",true);
         if (c.startService(request) == null) throw new IOException("Termux unavailable");
     }
@@ -98,8 +100,11 @@ final class Machine {
         }
     }
 
-    // The runtime hands the authenticated display socket to QEMU directly.
     void attach(Socket socket,char command) throws IOException {
+        attach(socket,command,null);
+    }
+
+    void attach(Socket socket,char command,Consumer<String> waiting) throws IOException {
         socket.connect(new InetSocketAddress("127.0.0.1",port),1200);
         socket.setSoTimeout(6000);
         socket.setTcpNoDelay(true);
@@ -122,12 +127,21 @@ final class Machine {
             if (!MessageDigest.isEqual(proof,mac.doFinal(request)))
                 throw new Rejected("The local console didn’t authenticate.");
         } catch (GeneralSecurityException e) { throw new IOException(e); }
-        StringBuilder result = new StringBuilder();
-        while (result.length() < 512) {
-            int next = in.readUnsignedByte();
-            if (next == 10) break;
-            result.append((char)next);
+        // Termux can now acknowledge the launch before the disk import finishes.
+        // A silent connection still times out even when the import is slow.
+        String previous = "";
+        while (true) {
+            ByteArrayOutputStream line = new ByteArrayOutputStream();
+            int next;
+            while ((next = in.readUnsignedByte()) != 10) {
+                if (line.size() >= 1024) throw new Rejected("Invalid runtime response.");
+                line.write(next);
+            }
+            String result = line.toString("UTF-8");
+            if (result.equals("OK")) return;
+            if (command != 'V' || !result.startsWith("WAIT ")) throw new Rejected(result);
+            if (waiting != null && !result.equals(previous)) waiting.accept(result.substring(5));
+            previous = result;
         }
-        if (!"OK".equals(result.toString())) throw new Rejected(result.toString());
     }
 }

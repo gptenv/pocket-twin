@@ -3,6 +3,8 @@ import hashlib
 import os
 from pathlib import Path
 import secrets
+import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -18,6 +20,7 @@ with tempfile.TemporaryDirectory() as temp:
     private.mkdir()
     (private / "android.iso").write_bytes(bytes(2048 * 64))
     subprocess.run(["javac", "-cp", sdk, "-d", temp, src / "Machine.java", src / "Rfb.java",
+                    src / "LaunchResult.java", src / "LaunchMessage.java",
                     src / "PhoneLink.java", root / "tools/ci/PhoneLinkCheck.java",
                     root / "tools/ci/Bitmap.java", root / "tools/ci/ConsoleCheck.java"], check=True)
     subprocess.run(["java", "-cp", temp, "org.gptenv.pockettwin.PhoneLinkCheck"], check=True, timeout=20)
@@ -29,11 +32,22 @@ with tempfile.TemporaryDirectory() as temp:
     invalid = private / "arm64.zip"
     invalid.write_bytes(b"truncated download")
     result = subprocess.run([sys.executable, "-c", script, "0", "arm64", "2048", "off"],
-                            input=(secrets.token_hex(32) + "\n").encode(), env=env, timeout=20)
+                            input=(secrets.token_hex(32) + "\n").encode(), env=env,
+                            stdout=subprocess.PIPE, timeout=20)
     if (arm.exists() or "checksum mismatch" not in (private / "latest.log").read_text()
-            or result.returncode != 0):
-        raise RuntimeError("ARM64 checksum rejection failed")
+            or not result.stdout.startswith(b"PT_ERROR Wrong ZIP") or result.returncode != 0):
+        raise RuntimeError("ARM64 checksum rejection failed: " + result.stdout.decode(errors="replace"))
     invalid.unlink()
+    # An occupied controller port must be reported even before a viewer can attach.
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        busy = subprocess.run([sys.executable, "-c", script, str(occupied.getsockname()[1]),
+                               "arm64", "2048", "off"], env=env,
+                              input=(secrets.token_hex(32) + "\n").encode(),
+                              stdout=subprocess.PIPE, timeout=10)
+        if busy.returncode == 0 or busy.stdout.strip() != b"PT_BIND":
+            raise RuntimeError("Missing local port failure result")
     full_image = os.environ.get("POCKET_TWIN_ARM_ZIP")
     check_boot = os.environ.get("POCKET_TWIN_BOOT_TEST") == "1"
     if check_boot and not full_image:
@@ -73,18 +87,34 @@ ro.system.build.date=Thu Dec 17 07:07""")
         key = secrets.token_hex(32)
         full_boot = check_boot and mode == "arm64" and online == "on"
         ram = "3072" if full_boot else "1024"
+        slow = not full_image and mode == "arm64" and online == "on"
+        launch_env = env.copy()
+        if slow:
+            # Hold the monitor greeting beyond both the old reconnect window
+            # and the socket read timeout. The viewer must receive keepalives.
+            wrapper = Path(temp) / "qemu-system-aarch64"
+            real = shlex.quote(shutil.which(wrapper.name))
+            wrapper.write_text(f'#!/bin/sh\nsleep 9\nexec {real} "$@"\n')
+            wrapper.chmod(0o700)
+            launch_env["PATH"] = temp + os.pathsep + env["PATH"]
         runtime = subprocess.Popen([sys.executable, "-c", script, port, mode, ram, online],
-                                   stdin=subprocess.PIPE, env=env, start_new_session=True)
+                                   stdin=subprocess.PIPE, env=launch_env, start_new_session=True)
         try:
             runtime.stdin.write((key + "\n").encode())
             runtime.stdin.close()
             importing = bool(full_image and mode == "arm64")
             subprocess.run(["java", "-cp", temp + os.pathsep + str(sdk),
-                            "org.gptenv.pockettwin.ConsoleCheck", port, mode, online, str(importing), str(full_boot)],
+                            "org.gptenv.pockettwin.ConsoleCheck", port, mode, online, str(importing),
+                            str(full_boot), str(slow)],
                            env={**os.environ, "CHECK_KEY": key}, check=True,
                            timeout=1260 if full_boot else 240 if importing else 60)
             if runtime.wait(timeout=8):
                 raise RuntimeError("VM runtime failed")
+            log = (private / "latest.log").read_text()
+            if ("QEMU monitor ready" not in log or log.count("Connected to the QEMU display") < 2
+                    or "'-mon' is deprecated" in log or list(private.glob("display-*.sock"))):
+                raise RuntimeError("Display connection or cleanup failed")
+            print("Display transport:", "anonymous socket" if "anonymous display" in log else "private socket")
             machine = uuid.UUID((private / "machine.uuid").read_text())
             if identifier is not None and machine != identifier:
                 raise RuntimeError("Machine identity changed")

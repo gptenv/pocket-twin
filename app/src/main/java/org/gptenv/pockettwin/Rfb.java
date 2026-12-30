@@ -21,6 +21,8 @@ final class Rfb implements Closeable {
     interface Screen {
         void frame(Bitmap bitmap);
         void report(String message);
+        default void waiting(String message) {}
+        default String launchError() { return null; }
     }
     private final Screen screen;
     private final Machine machine;
@@ -42,32 +44,55 @@ final class Rfb implements Closeable {
     }
 
     void run(boolean starting, boolean importing) {
-        int tries = starting ? (importing ? 450 : 48) : 6;
+        int tries = starting ? (importing ? 90 : 60) : 25;
+        boolean retriedDisplay = false;
+        String reason = "Cannot reach the Pocket Twin runtime in Termux.";
         for (int i = 0; i < tries && !closed; i++) {
             boolean opened = false;
+            boolean attached = false;
             try (Socket client = new Socket()) {
                 socket = client;
                 if (closed) return;
-                machine.attach(client,'V');
+                machine.attach(client,'V',screen::waiting);
+                attached = true;
+                screen.waiting("Connected to Termux. Opening the QEMU display…");
                 DataInputStream in = new DataInputStream(new BufferedInputStream(client.getInputStream(),65536));
                 DataOutputStream out = new DataOutputStream(client.getOutputStream());
                 negotiate(in,out);
-                client.setSoTimeout(0);
                 opened = true;
                 output = out;
                 request(false);
+                client.setSoTimeout(30000);
+                update(in);
+                client.setSoTimeout(0);
                 while (!closed) update(in);
                 return;
             } catch (Machine.Rejected e) {
                 screen.report(e.getMessage()); return;
             } catch (IOException | IllegalArgumentException e) {
+                output = null;
                 if (closed) return;
-                if (opened) { screen.report("Display disconnected. Reconnect if the guest is still running."); return; }
+                if (opened) {
+                    if (retriedDisplay) {
+                        screen.report("The display disconnected again. Tap Reconnect to check the guest.");
+                        return;
+                    }
+                    // Also lets the runtime report an exit signal after a live guest disappears.
+                    retriedDisplay = true;
+                    screen.waiting("Display interrupted. Reconnecting…");
+                    tries = i + 6;
+                    reason = "The display disconnected and the runtime stopped answering.";
+                } else if (attached) reason = "Termux answered but the QEMU display handshake failed.";
+                else if (socket != null && socket.isConnected()) reason = "The local runtime did not complete authentication.";
+                String error = screen.launchError();
+                if (error != null) { screen.report(error); return; }
+                if (i == 5 && !opened) screen.waiting(reason + " Retrying…");
                 try { Thread.sleep(400); }
                 catch (InterruptedException ex) { Thread.currentThread().interrupt(); return; }
             } finally { output = null; }
         }
-        if (!closed) screen.report("No display. Check Termux permissions, packages and ~/.pocket-twin/latest.log.");
+        if (!closed) screen.report(reason + "\nCheck ~/.pocket-twin/latest.log, then tap Reconnect. "
+                + "If the guest is off, choose Leave and start it from Virtual machine.");
     }
 
     private void negotiate(DataInputStream in,DataOutputStream out) throws IOException {
