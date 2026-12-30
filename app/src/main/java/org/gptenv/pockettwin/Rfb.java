@@ -12,9 +12,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
 
 /** A small RFB 3.8 client for the private QEMU display. Only raw pixels and resize. */
 final class Rfb implements Closeable {
@@ -26,7 +23,8 @@ final class Rfb implements Closeable {
     }
     private final Screen screen;
     private final Machine machine;
-    private final ExecutorService input = Executors.newSingleThreadExecutor();
+    private final InputQueue input = new InputQueue("Guest mouse and keyboard");
+    private int pointerMask;
     private volatile Socket socket;
     private volatile boolean closed;
     private volatile DataOutputStream output;
@@ -60,6 +58,7 @@ final class Rfb implements Closeable {
                 DataOutputStream out = new DataOutputStream(client.getOutputStream());
                 negotiate(in,out);
                 opened = true;
+                input.clear();
                 output = out;
                 request(false);
                 client.setSoTimeout(30000);
@@ -167,19 +166,37 @@ final class Rfb implements Closeable {
                 (byte)(w>>>8),(byte)w,(byte)(h>>>8),(byte)h});
     }
 
-    private void send(byte[] packet) {
-        if (closed || output == null) return;
-        try {
-            input.execute(() -> {
-                try {
-                    synchronized (Rfb.this) { if (output != null && !closed) output.write(packet); }
-                } catch (IOException e) { disconnect(); }
-            });
-        } catch (RejectedExecutionException ignored) { /* viewer closed */ }
+    private void send(byte[] packet) { send(packet,0); }
+
+    private void send(byte[] packet,int group) {
+        DataOutputStream stream = output;
+        if (closed || stream == null) return;
+        if (!input.offer(group,() -> {
+            try {
+                synchronized (Rfb.this) {
+                    if (output == stream && !closed) stream.write(packet);
+                }
+            } catch (IOException e) { if (output == stream) disconnect(); }
+        })) disconnect();
     }
 
     void pointer(int x,int y,boolean down) {
-        send(new byte[]{5,(byte)(down ? 1 : 0),(byte)(x>>>8),(byte)x,(byte)(y>>>8),(byte)y});
+        pointer(x,y,down?1:0);
+    }
+    void pointer(int x,int y,int mask) {
+        int group = pointerMask == mask ? 1+mask : 0;
+        pointerMask = mask;
+        send(new byte[]{5,(byte)mask,(byte)(x>>>8),(byte)x,(byte)(y>>>8),(byte)y},group);
+    }
+    void wheel(int x,int y,int steps) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        int wheel=steps>0?8:16;
+        for (int i=0;i<Math.min(12,Math.abs(steps));i++) {
+            byte[] packet={5,(byte)(pointerMask|wheel),(byte)(x>>>8),(byte)x,(byte)(y>>>8),(byte)y,
+                    5,(byte)pointerMask,(byte)(x>>>8),(byte)x,(byte)(y>>>8),(byte)y};
+            bytes.write(packet,0,packet.length);
+        }
+        send(bytes.toByteArray());
     }
 
     private static void key(ByteArrayOutputStream stream,int symbol,boolean press) {
@@ -188,8 +205,7 @@ final class Rfb implements Closeable {
         stream.write(packet,0,packet.length);
     }
 
-    void tap(int sym) {
-        ByteArrayOutputStream stream = new ByteArrayOutputStream();
+    private static void typed(ByteArrayOutputStream stream,int sym) {
         String upper = "~!@#$%^&*()_+{}|:\"<>?";
         String lower =  "`1234567890-=[]\\;',./";
         int index = upper.indexOf(sym);
@@ -199,7 +215,31 @@ final class Rfb implements Closeable {
         sym = sym >= 'A' && sym <= 'Z' ? sym + 32 : sym;
         key(stream,sym,true); key(stream,sym,false);
         if (shift) key(stream,0xffe1,false);
-        send(stream.toByteArray());
+    }
+    void tap(int sym) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        typed(bytes,sym);
+        send(bytes.toByteArray());
+    }
+    void text(String value) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        for (int i=0;i<value.length();i++) {
+            char c=value.charAt(i);
+            if (c=='\n') c=0xff0d;
+            else if (c=='\t') c=0xff09;
+            typed(bytes,c);
+        }
+        send(bytes.toByteArray());
+    }
+    void keyEvent(int symbol,boolean pressed) {
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        key(bytes,symbol,pressed);
+        send(bytes.toByteArray());
+    }
+    void shortcut(int modifier,int symbol) {
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        key(bytes,modifier,true); key(bytes,symbol,true); key(bytes,symbol,false);
+        key(bytes,modifier,false); send(bytes.toByteArray());
     }
 
     private void disconnect() {
@@ -210,6 +250,6 @@ final class Rfb implements Closeable {
     @Override public void close() {
         closed = true;
         disconnect();
-        input.shutdownNow();
+        input.close();
     }
 }

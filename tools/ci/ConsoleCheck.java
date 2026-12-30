@@ -104,6 +104,7 @@ public final class ConsoleCheck {
     }
     public static void main(String[] args) throws Exception {
         checkLaunchMessages();
+        InputCheck.units();
         Machine machine = new Machine(Integer.parseInt(args[0]),
                 HexFormat.of().parseHex(System.getenv("CHECK_KEY")));
         boolean fullBoot = args.length > 4 && Boolean.parseBoolean(args[4]);
@@ -116,6 +117,7 @@ public final class ConsoleCheck {
         if (!expected.equals(machine.status())) throw new AssertionError("Wrong guest or network");
         if (!fullBoot && args[1].equals("arm64") != machine.bootProgress().equals("Starting firmware"))
             throw new AssertionError("Unexpected boot progress for blank disk");
+        if (!fullBoot) InputCheck.device(machine);
         Thread.sleep(350);
         connect(machine,false,false);
         try (Socket socket = new Socket()) { machine.attach(socket,'Q'); }

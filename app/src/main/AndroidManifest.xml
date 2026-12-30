@@ -28,7 +28,7 @@
         <activity android:name=".AppsActivity" android:exported="false"/>
         <activity android:name=".LineActivity" android:exported="false"/>
         <activity android:name=".MachineActivity" android:exported="false"/>
-        <activity android:name=".ConsoleActivity" android:exported="false"
+        <activity android:name=".ConsoleActivity" android:exported="false" android:enableOnBackInvokedCallback="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"/>
         <receiver android:name=".LaunchResult" android:exported="false"/>
         <receiver android:name=".LineReceiver" android:exported="false"/>

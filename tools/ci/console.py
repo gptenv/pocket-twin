@@ -20,6 +20,8 @@ with tempfile.TemporaryDirectory() as temp:
     private.mkdir()
     (private / "android.iso").write_bytes(bytes(2048 * 64))
     subprocess.run(["javac", "-cp", sdk, "-d", temp, src / "Machine.java", src / "Rfb.java",
+                    src / "InputQueue.java", src / "TouchChannel.java", src / "Viewport.java",
+                    root / "tools/ci/InputCheck.java",
                     src / "LaunchResult.java", src / "LaunchMessage.java",
                     src / "PhoneLink.java", root / "tools/ci/PhoneLinkCheck.java",
                     root / "tools/ci/Bitmap.java", root / "tools/ci/ConsoleCheck.java"], check=True)
