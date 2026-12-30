@@ -61,6 +61,15 @@ This experimental target uses the QEMU `virt` board, four virtual ARM CPUs, 720 
 2. Install the APK signed by the same key. In Termux run `pkg install qemu-utils`. Keep the original disks and UUID in place.
 3. Choose **Start ARM64 Android**. A running VM still uses the old launch settings until its next cold start. Let the boot menu count down. App compilation on the first boot can take several minutes.
 
+### When the viewer cannot connect
+
+An older build could show “No display” after switching apps during startup. A blank guest with a boot progress indicator means the viewer has already connected. Changing the renderer only affects frames after that connection.
+
+* If you are returning to a live guest, tap **Reconnect**. A reconnect never opens another copy of the disk. The viewer can now attach during import and shows the current stage while it waits.
+* To use an updated runtime, power down the old guest first, then choose **Start ARM64 Android**. Keep the existing ARM64 folder, including the overlay. Never remove the lock or disk files to try to free a running VM.
+* If the VM stopped, run `tail -n 25 ~/.pocket-twin/latest.log` in Termux. The log records when the runtime starts listening, the viewer authenticates, the QEMU monitor becomes ready and the private display connects. It also records the QEMU exit status when the runtime survives the exit. A previous `-mon` deprecation warning by itself does not mean that QEMU failed.
+* If the log ends before a new launch or Termux was closed, check `ps -A -o pid,ppid,stat,comm | grep -Ei 'python|qemu'`. A Python process alone does not identify a running guest. If QEMU was killed with signal 9, try closing other apps and selecting **2 GiB**. The signal alone cannot identify why it was killed.
+
 ### Display settings
 
 The toolbar shows **Vulkan** after the phone presents its first Vulkan frame. Tap the renderer button to switch to **Canvas** or back to **Vulkan**. The choice persists and applies to either guest architecture. **Refresh** reconnects the viewer and requests a full frame. Use it if an image gets stuck after returning from another app.
@@ -117,7 +126,8 @@ The guest can remain active after switching to other apps as long as Android kee
 
 * The APK uses Android’s native profile APIs, with no analytics or remote control service. The app shows only a short suffix of its profile-specific Android ID. The UI does not accept remote commands.
 * The VM runner is in `app/src/main/assets/vm.py`. A file lock prevents two runners from writing the disk at once. One persistent machine UUID supplies a stable virtual NIC address. Networking defaults to off. Enabling it uses QEMU user networking with no inbound port forwarding. Guests can reach network resources available to the host, including local addresses and metered mobile data.
-* The viewer listens through a local runtime bound to IPv4 loopback. The app and runtime authenticate with fresh nonces and HMAC-SHA-256. QEMU receives an authenticated socket over its private monitor connection. There is no listening VNC port. The loopback pixel and input stream is unencrypted. Treat the OS, Termux and software with access to them as trusted. Do not use a hostile image. QEMU shares the Termux security boundary.
+* The runtime listens on IPv4 loopback. The app and runtime authenticate with fresh nonces and HMAC-SHA-256. After authentication, the runtime relays the display through a private Unix socket inside Termux. Hosts that cannot bind a Unix socket use an anonymous socket pair through QMP. Neither path exposes a TCP VNC port. The loopback pixel and input stream is unencrypted. Treat the OS, Termux and software with access to them as trusted. Do not use a hostile image. QEMU shares the Termux security boundary.
+* A private one-time Termux result callback lets the app show a startup error even if the viewer was closed. The app saves only the latest launch identifier and a short error in private preferences. Starting again clears the error. The runtime discards guest serial output.
 * The app does not guarantee Play certification, separate phone services, uninterrupted execution, per-app routing, full device virtualization or successful provisioning on a specific One UI build.
 
 ## Build and publish
@@ -141,7 +151,7 @@ This creates `gptenv/pocket-twin`, configures the signing secrets and pushes `ma
 
 Every push or merge into `main` triggers **Android APKs**. New runs cancel older runs of the same workflow on that branch. It publishes two separate Actions artifacts containing the APK and SHA-256 for 30 days. The release job reads `POCKET_KEYSTORE_B64` and `POCKET_KEY_PASSWORD` on main. With neither it publishes an explicitly unsigned release. With just one it fails. The debug key is transient on a clean runner. The APKs are in **Actions → run → Artifacts**. They are not committed to source control.
 
-The third job runs `python3 tools/ci/console.py` with both QEMU architectures, UEFI, qemu-img, qemu-io and the Android SDK. It also runs a headless Vulkan swapchain test with Mesa and checks five frames of different sizes and orientations. It checks the rejection of a bad ZIP, the console, reconnect, guest identities, configured network modes and local phone draft handling using sparse test disks with a single fixture sector, a host-only bitmap stand-in and sample data. It checks that the original disk remains unchanged and the display layer survives a restart. This smoke test does not boot the full Android distribution, connect to a carrier, activate an eSIM or make calls.
+The third job runs `python3 tools/ci/console.py` with both QEMU architectures, UEFI, qemu-img, qemu-io and the Android SDK. It also runs a headless Vulkan swapchain test with Mesa and checks five frames of different sizes and orientations. It checks bad ZIP and busy port errors, leaving and reconnecting during a nine-second monitor delay, guest identities, configured network modes and local phone draft handling using sparse test disks with a single fixture sector, a host-only bitmap stand-in and sample data. It checks that the original disk remains unchanged and the display layer survives a restart. This smoke test does not boot the full Android distribution, connect to a carrier, activate an eSIM or make calls.
 
 For a local test of the real import, set `POCKET_TWIN_ARM_ZIP` to the downloaded file's path and run `python3 tools/ci/console.py` with a few GiB free in the temporary directory. This uses disposable disks, checks the imported files with `qemu-img check` and relaunches without the ZIP. The standard Actions run does not download this third-party image.
 

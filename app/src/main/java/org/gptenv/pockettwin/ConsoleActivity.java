@@ -32,6 +32,7 @@ public final class ConsoleActivity extends Page {
     private Rfb session;
     private PhoneLink link;
     private Button status;
+    private Button reconnect;
     private boolean starting;
 
     @Override protected void onCreate(Bundle state) {
@@ -67,6 +68,7 @@ public final class ConsoleActivity extends Page {
         strip.addView(keys);
         root.addView(strip,new LinearLayout.LayoutParams(MATCH,dp(58)));
         button(keys,"Leave",this::finish);
+        reconnect = button(keys,"Reconnect",this::connect);
         graphics = button(keys,"Display",this::graphicsOptions);
         button(keys,"Type",this::keyboard);
         button(keys,"Phone",this::phone);
@@ -78,7 +80,6 @@ public final class ConsoleActivity extends Page {
             int key = codes[i];
             button(keys,labels[i],() -> { if (session != null) session.tap(key); });
         }
-        button(keys,"Reconnect",this::connect);
     }
 
     private Button button(LinearLayout parent,String name,Runnable click) {
@@ -104,6 +105,7 @@ public final class ConsoleActivity extends Page {
     }
     @Override protected void onStop() {
         watching = null;
+        current = null;
         if (!work) stopGpu();
         if (session != null) session.close();
         session = null;
@@ -116,21 +118,38 @@ public final class ConsoleActivity extends Page {
         closeLink();
         if (session != null) session.close();
         boolean importing = starting && getIntent().getBooleanExtra("import",false);
-        banner.setText(importing ? "Preparing ARM64 Android…\nFirst start verifies the ZIP and imports both disks. This can take a few minutes."
+        reconnect.setVisibility(View.GONE);
+        banner.setText(importing ? "Waiting for Termux to start ARM64 Android…"
                 : starting ? "Starting QEMU in Termux…" : "Connecting to local display…");
         banner.setVisibility(View.VISIBLE);
         display.bitmap = null;
         if (gpu != null) gpu.frame(null);
         display.invalidate();
         boolean wait = starting;
-        starting = false;
         status.setText("Network");
         Rfb.Screen target = new Rfb.Screen() {
             boolean checked;
+            @Override public void waiting(String message) {
+                runOnUiThread(() -> {
+                    if (current != this) return;
+                    banner.setText(message);
+                    banner.setVisibility(View.VISIBLE);
+                    if (checked) {
+                        checked = false;
+                        closeLink();
+                        watching = null;
+                        progress.setVisibility(View.GONE);
+                    }
+                });
+            }
+            @Override public String launchError() {
+                return LaunchResult.error(ConsoleActivity.this);
+            }
             @Override public void report(String message) {
                 runOnUiThread(() -> {
                     if (current != this) return;
                     watching = null;
+                    reconnect.setVisibility(View.VISIBLE);
                     progress.setVisibility(View.GONE);
                     banner.setText(message);
                     banner.setVisibility(View.VISIBLE);
@@ -141,6 +160,8 @@ public final class ConsoleActivity extends Page {
                     if (current != this || session == null) return;
                     if (!checked) {
                         checked = true;
+                        starting = false;
+                        LaunchResult.connected(ConsoleActivity.this);
                         showStatus(this);
                     }
                     display.bitmap = bitmap;

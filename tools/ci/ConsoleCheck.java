@@ -7,6 +7,32 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 public final class ConsoleCheck {
+    private static void leaveWhilePreparing(Machine machine) throws Exception {
+        CompletableFuture<String> stage = new CompletableFuture<>();
+        try (Rfb viewer = new Rfb(machine,new Rfb.Screen() {
+            @Override public void report(String error) { stage.completeExceptionally(new AssertionError(error)); }
+            @Override public void frame(Bitmap bitmap) { stage.completeExceptionally(new AssertionError("No progress")); }
+            @Override public void waiting(String message) {
+                if (message.startsWith("Starting QEMU")) stage.complete(message);
+            }
+        })) {
+            Thread io = new Thread(() -> viewer.run(true,true));
+            io.setDaemon(true);
+            io.start();
+            System.out.println("Leaving during startup at " + stage.get(12,TimeUnit.SECONDS));
+        }
+    }
+
+    private static void checkLaunchMessages() {
+        if (!"Wrong ZIP".equals(LaunchMessage.describe("PT_ERROR Wrong ZIP\n","",0,0))
+                || !LaunchMessage.describe("PT_BUSY","",0,0).contains("already")
+                || !LaunchMessage.describe("PT_BIND","",0,0).contains("port")
+                || !LaunchMessage.describe("","allow-external-apps",1,0).contains("termux-reload-settings")
+                || !LaunchMessage.describe("","/usr/bin/python",1,0).contains("pkg install python")
+                || LaunchMessage.describe("","private data",1,0).contains("private data")
+                || LaunchMessage.describe("","",0,0) != null)
+            throw new AssertionError("Unexpected launch result");
+    }
     // The firmware splash cannot pass this slow optional check of the pinned guest.
     private static void bootAndroid(Machine machine) throws Exception {
         java.util.concurrent.atomic.AtomicReference<Bitmap> last = new java.util.concurrent.atomic.AtomicReference<>();
@@ -77,11 +103,14 @@ public final class ConsoleCheck {
         }
     }
     public static void main(String[] args) throws Exception {
+        checkLaunchMessages();
         Machine machine = new Machine(Integer.parseInt(args[0]),
                 HexFormat.of().parseHex(System.getenv("CHECK_KEY")));
         boolean fullBoot = args.length > 4 && Boolean.parseBoolean(args[4]);
+        boolean slow = args.length > 5 && Boolean.parseBoolean(args[5]);
+        if (slow) leaveWhilePreparing(machine);
         if (fullBoot) bootAndroid(machine);
-        else connect(machine,true,Boolean.parseBoolean(args[3]));
+        else connect(machine,!slow,Boolean.parseBoolean(args[3]));
         String expected = args[1].equals("arm64") ? "ARM64" : "x86-64";
         expected += args[2].equals("on") ? " · NAT on" : " · Offline";
         if (!expected.equals(machine.status())) throw new AssertionError("Wrong guest or network");

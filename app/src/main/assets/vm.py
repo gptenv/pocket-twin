@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -30,21 +31,37 @@ lock = open("running.lock", "a")
 try:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
+    print("PT_BUSY")
     sys.exit(0)  # Reopen the existing guest. Never start two writers.
 log = open("latest.log", "w", buffering=1)
 sys.stderr = log
 server = socket.socket()
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-server.bind(("127.0.0.1", int(port)))
+try:
+    server.bind(("127.0.0.1", int(port)))
+except OSError:
+    print("PT_BIND")
+    raise
 server.settimeout(0.6)
 qmp, child = socket.socketpair()
-qmp.settimeout(4)
+qmp.settimeout(30)
 stream = qmp.makefile("rb")
 qmp_lock = threading.Lock()
 slots = threading.BoundedSemaphore(6)
+ready = threading.Event()
+stopped = threading.Event()
+display = Path("display-" + secrets.token_hex(8) + ".sock")
+named_display = False
 guest = None
 failure = None
 phase = b"F"
+launch_stage = "Checking the virtual machine"
+
+
+def progress(message):
+    global launch_stage
+    launch_stage = message
+    print(message, file=log)
 
 
 ARM_ZIP = "UTM-VM-lineage-24.0-20261217-jqssun-virtio_arm64only.zip"
@@ -92,7 +109,7 @@ def prepare_arm():
         raise RuntimeError("Free at least 3 GiB before importing. Allow more for user data.")
     stage = home / ".arm64-import"
     stage.mkdir(mode=0o700, exist_ok=True)
-    print("Checking ARM64 image digest", file=log)
+    progress("Checking ARM64 image digest")
     with src.open("rb") as source:
         digest = hashlib.sha256()
         for block in iter(lambda: source.read(2**20), b""):
@@ -101,7 +118,7 @@ def prepare_arm():
             raise RuntimeError("Wrong ZIP or checksum mismatch. Use the pinned ARM64 download without modifying it.")
         with zipfile.ZipFile(source) as archive:
             for name, (length, expected) in ARM_DISKS.items():
-                print("Importing " + name, file=log)
+                progress("Importing " + name)
                 member = archive.getinfo("LineageOS_on_arm64.utm/Data/" + name)
                 if member.file_size != length:
                     raise RuntimeError("Disk size changed. Check the original download.")
@@ -130,7 +147,7 @@ def display_disk(folder):
     offset = 2215313408
     before = "79f8e2a8b99d45842233235c05c2a9fe664e9fe10edff62fb26a8dc3d03f1485"
     after = "96b6acd9769904bc745cb04c9f835fdde68a5cc2fe14bff1e359c1bea8f911f7"
-    print("Preparing ARM64 display overlay", file=log)
+    progress("Preparing ARM64 display overlay")
     with tempfile.NamedTemporaryFile(dir=folder, prefix=".display-") as temp:
         patch = Path(temp.name)
         overlay = patch.with_suffix(".qcow2")
@@ -264,9 +281,19 @@ def watch_boot(channel):
 
 
 def start():
+    global named_display
     args = arm_args() if boot == "arm64" else x86_args()
+    progress("Starting QEMU and waiting for its monitor")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.bind(str(display))
+        display.unlink()
+        named_display = True
+    except OSError:
+        # Some restricted hosts allow socketpair() but no named Unix sockets.
+        print("Using an anonymous display socket", file=log)
     args.extend(["-chardev", f"socket,id=control,fd={child.fileno()}",
-                 "-mon", "chardev=control,mode=control", "-vnc", "none"])
+                 "-qmp", "chardev:control", "-vnc", f"unix:{display}" if named_display else "none"])
     descriptors = [child.fileno()]
     if boot == "arm64":
         channel, serial = socket.socketpair()
@@ -311,7 +338,6 @@ def read_message():
 
 
 def execute(name, arguments=None, connection=None):
-    """Serialize commands. Only the selected viewer FD is given to QEMU."""
     message = (json.dumps({"execute": name, "arguments": arguments or {}}) + "\n").encode()
     if connection is None:
         qmp.sendall(message)
@@ -332,13 +358,75 @@ def respond(peer, message):
     peer.sendall(message.encode("utf-8") + b"\n")
 
 
+def open_display():
+    if named_display:
+        screen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            screen.settimeout(4)
+            screen.connect(str(display))
+            return screen
+        except OSError:
+            screen.close()
+            raise
+    screen, endpoint = socket.socketpair()
+    try:
+        with endpoint, qmp_lock:
+            execute("getfd", {"fdname": "screen"}, endpoint)
+            execute("add_client", {"protocol": "vnc", "fdname": "screen"})
+        return screen
+    except Exception:
+        screen.close()
+        raise
+
+
+def relay_display(peer):
+    # No TCP VNC listener or handoff of an Android TCP descriptor to QEMU.
+    screen = None
+    try:
+        screen = open_display()
+        screen.settimeout(4)
+        greeting = receive(screen, 12)
+    except (OSError, EOFError, RuntimeError) as error:
+        if screen is not None:
+            screen.close()
+        print("QEMU display connection failed:", repr(error), file=log)
+        respond(peer, "Termux is running but QEMU did not open its display. Tap Reconnect.")
+        return
+    with screen:
+        print("Connected to the QEMU display", file=log)
+        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        peer.sendall(b"OK\n" + greeting)
+        # No idle timeout on a static screen. Bound individual transfers so a
+        # stalled app cannot block power commands or the next viewer.
+        peer.settimeout(15)
+        screen.settimeout(15)
+        while True:
+            readable, _, _ = select.select([peer, screen], [], [])
+            for source in readable:
+                block = source.recv(128 * 1024)
+                if not block:
+                    return
+                (screen if source is peer else peer).sendall(block)
+
+
 def serve(peer):
     try:
         with peer:
             peer.settimeout(5)
             command = authenticate(peer)
+            if command == b"V":
+                print("Viewer authenticated", file=log)
+                while not ready.is_set():
+                    respond(peer, "WAIT " + launch_stage)
+                    ready.wait(1.5)
+            elif not ready.is_set():
+                respond(peer, launch_stage)
+                return
             if failure:
                 respond(peer, failure)
+                return
+            if command == b"V":
+                relay_display(peer)
                 return
             if command == b"S":
                 respond(peer, "OK")
@@ -352,38 +440,15 @@ def serve(peer):
                 if command in (b"P", b"Q"):
                     execute("system_powerdown" if command == b"P" else "quit")
                     respond(peer, "OK")
-                elif command == b"V":
-                    # No VNC listening port. QEMU receives an authenticated, connected socket.
-                    peer.setblocking(True)
-                    execute("getfd", {"fdname": "screen"}, peer)
-                    respond(peer, "OK")
-                    execute("add_client", {"protocol": "vnc", "fdname": "screen"})
     except (OSError, EOFError, RuntimeError, ValueError) as error:
-        if isinstance(error, RuntimeError):
-            print(error, file=log)
+        if not isinstance(error, (BrokenPipeError, ConnectionResetError, EOFError)):
+            print("Local console:", repr(error), file=log)
     finally:
         slots.release()
 
 
-try:
-    guest = start()
-    child.close()
-    if "QMP" not in read_message():
-        raise RuntimeError("No QEMU monitor.")
-    execute("qmp_capabilities")
-except (RuntimeError, OSError, ValueError, EOFError, zipfile.BadZipFile, KeyError) as error:
-    print(str(error), file=log)
-    failure = str(error).partition("\n")[0][:220] or "QEMU did not start. Check ~/.pocket-twin/latest.log."
-try:
-    server.listen(4)
-    started = time.monotonic()
-    while True:
-        if guest and guest.poll() is not None:
-            if time.monotonic() - started > 10 or guest.returncode == 0:
-                break
-            failure = "QEMU exited early. Check ~/.pocket-twin/latest.log in Termux."
-        if failure and time.monotonic() - started > 8:
-            break
+def accept_connections():
+    while not stopped.is_set():
         try:
             client, _ = server.accept()
         except socket.timeout:
@@ -392,10 +457,61 @@ try:
             client.close()
             continue
         threading.Thread(target=serve, args=(client,), daemon=True).start()
+
+
+def exit_message(code):
+    if code == -9:
+        return "QEMU was killed (signal 9). Close other apps and try 2 GiB. Check Termux battery settings."
+    if code < 0:
+        return f"QEMU stopped on signal {-code}. Check ~/.pocket-twin/latest.log in Termux."
+    return f"QEMU exited with status {code}. Check ~/.pocket-twin/latest.log in Termux."
+
+
+def launch():
+    global guest, failure
+    try:
+        guest = start()
+        child.close()
+        if "QMP" not in read_message():
+            raise RuntimeError("No QEMU monitor.")
+        execute("qmp_capabilities")
+        qmp.settimeout(4)
+        print("QEMU monitor ready", file=log)
+    except Exception as error:
+        print("Launch failed:", repr(error), file=log)
+        if guest is not None and guest.poll() is not None:
+            failure = exit_message(guest.returncode)
+        elif guest is not None:
+            failure = "QEMU did not finish starting. Check ~/.pocket-twin/latest.log in Termux."
+        else:
+            failure = str(error).partition("\n")[0][:220] or "Termux could not start QEMU."
+    finally:
+        ready.set()
+
+
+# A slow import must not look like an unreachable Termux installation.
+server.listen(4)
+print("Pocket Twin runtime listening on loopback", file=log)
+listener = threading.Thread(target=accept_connections, daemon=True)
+listener.start()
+try:
+    launch()
+    if not failure:
+        code = guest.wait()
+        print("QEMU exited with status", code, file=log)
+        if code:
+            failure = exit_message(code)
+    if failure:
+        print("PT_ERROR " + failure, flush=True)
+        time.sleep(8)  # Let active viewers read the authenticated error too.
 finally:
+    stopped.set()
+    listener.join()
     server.close()
     stream.close()
     qmp.close()
     if guest is not None and guest.poll() is None:
         guest.terminate()
         guest.wait()
+    if named_display:
+        display.unlink(missing_ok=True)
