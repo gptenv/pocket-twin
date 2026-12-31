@@ -69,3 +69,41 @@ thread.join(2)
 assert not thread.is_alive()
 assert namespace["input_stats"]["mouse"] == 8, namespace["input_stats"]
 print("Android tap, swipe, mouse button, rotation, keyboard combination and navigation packet tests passed.")
+
+# QEMU can accept a socket connection before Android is listening. Verify
+# the runtime retries only the private offline target, never an auth prompt.
+from types import SimpleNamespace
+
+class Clock:
+    def __init__(self):
+        self.now = 0
+    def monotonic(self):
+        return self.now
+    def is_set(self):
+        return self.now >= 40
+    def wait(self, delay):
+        self.now += delay
+        if self.now >= 8:
+            namespace["phase"] = b"D"
+        return self.is_set()
+
+for error in ("device offline", "device unauthorized"):
+    clock = Clock()
+    namespace.update(time=clock, phase=b"F")
+    reconnects = []
+    def call(op, *args, guest=True):
+        assert clock.now >= 8
+        if op == "disconnect":
+            assert not guest and args == (bridge.target,)
+            reconnects.append(clock.now)
+        return SimpleNamespace(returncode=1, stdout="", stderr=error if op == "get-state" else "")
+    bridge.target = "localfilesystem:test"
+    bridge.call = call
+    bridge.closed = clock
+    bridge.online = False
+    bridge.connect()
+    if error == "device offline":
+        assert reconnects == [29], reconnects
+    else:
+        assert not reconnects and "authorization needed" in bridge.state
+print("Deferred Android input startup, offline retry and authorization handling passed.")
