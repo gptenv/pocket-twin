@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix="pt-") as temp:
                 print(status, flush=True)
                 if "Android input ready" in status:
                     break
-                if "authorization needed" in status or "lacks private Unix" in status:
+                if "authorization needed" in status or "forwarding probe failed" in status:
                     raise RuntimeError(status)
             except (OSError, EOFError):
                 pass
