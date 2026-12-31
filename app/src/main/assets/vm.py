@@ -366,86 +366,655 @@ def start():
         keyboard_available = False
     if boot == "arm64" and input_mode != "native":
         touch_available = keyboard_available = False
-    # Bind the direct input devices to the display controller so QEMU routes
-    # them through the same virtio-gpu. The USB tablet remains for firmware.
+    # Bind the direct input devices to the display. QMP events addressed to
+    # this display favor the bound device; unaddressed mouse and compatibility
+    # keyboard events use the unbound USB/PS2 devices. This also routes BTN_TOUCH
+    # to the correct multitouch device on older QEMU, even after mouse_set.
     if touch_available:
-        args.extend(["-device", "virtio-multitouch-pci,id=pt-touch,display=pt-screen"])
+        args.extend(["-device", f"virtio-multitouch-pci,display={SCREEN_ID}"])
+        print("Virtual multitouch screen enabled (display-bound)", file=log)
     if keyboard_available:
-        args.extend(["-device", "virtio-keyboard-pci,id=pt-kbd"])
-    # Headless: the private RFB server is the only display. No host window or share.
-    args.extend(["-display", "vnc=unix:" + str(display) + ",password=off",
-                 "-serial", "none", "-serial", "none" if boot != "arm64" else "stdio",
-                 "-monitor", "none", "-qmp", "stdio"])
-    named_display = True
-    print("Starting QEMU", file=log)
-    return subprocess.Popen(args, stdin=child, stdout=subprocess.PIPE, stderr=log,
-                            start_new_session=True)
+        args.extend(["-device", f"virtio-keyboard-pci,display={SCREEN_ID}"])
+        print("Virtual keyboard enabled (display-bound)", file=log)
+    progress("Starting QEMU and waiting for its monitor")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.bind(str(display))
+        display.unlink()
+        named_display = True
+    except OSError:
+        # Some restricted hosts allow socketpair() but no named Unix sockets.
+        print("Using an anonymous display socket", file=log)
+    args.extend(["-chardev", f"socket,id=control,fd={child.fileno()}",
+                 "-qmp", "chardev:control", "-vnc", f"unix:{display}" if named_display else "none"])
+    descriptors = [child.fileno()]
+    if boot == "arm64":
+        channel, serial = socket.socketpair()
+        descriptors.append(serial.fileno())
+        args.extend(["-chardev", f"socket,id=progress,fd={serial.fileno()}",
+                     "-serial", "chardev:progress"])
+        threading.Thread(target=watch_boot, args=(channel,), daemon=True).start()
+    try:
+        return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                pass_fds=descriptors)
+    finally:
+        if boot == "arm64":
+            serial.close()
+
+
+def receive(peer, count):
+    buf = bytearray()
+    while len(buf) < count:
+        block = peer.recv(count - len(buf))
+        if not block:
+            raise EOFError()
+        buf.extend(block)
+    return bytes(buf)
+
+
+def authenticate(peer):
+    nonce = secrets.token_bytes(32)
+    peer.sendall(nonce)
+    request = receive(peer, 33)
+    data = nonce + request
+    if not hmac.compare_digest(receive(peer, 32), hmac.digest(key, b"client" + data, "sha256")):
+        raise EOFError()
+    peer.sendall(hmac.digest(key, b"server" + data, "sha256"))
+    return request[0:1]
 
 
 def read_message():
-    length = struct.unpack(">I", stream.read(4))[0]
-    if length > 1 << 20:
-        raise RuntimeError("QMP message too large")
-    return json.loads(stream.read(length))
+    message = stream.readline(65536)
+    if not message:
+        raise EOFError()
+    return json.loads(message)
 
 
-def execute(command, **arguments):
-    with qmp_lock:
-        payload = json.dumps({"execute": command, "arguments": arguments}).encode()
-        qmp.sendall(struct.pack(">I", len(payload)) + payload)
-        while True:
-            message = read_message()
-            if "return" in message or "error" in message:
-                return message
+def execute(name, arguments=None, connection=None):
+    message = (json.dumps({"execute": name, "arguments": arguments or {}}) + "\n").encode()
+    if connection is None:
+        qmp.sendall(message)
+    else:
+        fd = array.array("i", [connection.fileno()])
+        sent = qmp.sendmsg([message], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fd)])
+        qmp.sendall(message[sent:])
+    while True:
+        result = read_message()
+        if "event" in result:
+            continue
+        if "error" in result:
+            raise RuntimeError(result["error"].get("desc", "QMP request failed"))
+        return result["return"]
 
 
-def serve(client):
+def respond(peer, message):
+    peer.sendall(message.encode("utf-8") + b"\n")
+
+
+def open_display():
+    if named_display:
+        screen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            screen.settimeout(4)
+            screen.connect(str(display))
+            return screen
+        except OSError:
+            screen.close()
+            raise
+    screen, endpoint = socket.socketpair()
     try:
-        client.settimeout(30)
-        challenge = secrets.token_bytes(32)
-        client.sendall(challenge)
-        request = client.recv(33)
-        if len(request) != 33:
+        with endpoint, qmp_lock:
+            execute("getfd", {"fdname": "screen"}, endpoint)
+            execute("add_client", {"protocol": "vnc", "fdname": "screen"})
+        return screen
+    except Exception:
+        screen.close()
+        raise
+
+
+def relay_display(peer):
+    # No TCP VNC listener or handoff of an Android TCP descriptor to QEMU.
+    screen = None
+    try:
+        screen = open_display()
+        screen.settimeout(4)
+        greeting = receive(screen, 12)
+    except (OSError, EOFError, RuntimeError) as error:
+        if screen is not None:
+            screen.close()
+        print("QEMU display connection failed:", repr(error), file=log)
+        respond(peer, "Termux is running but QEMU did not open its display. Tap Reconnect.")
+        return
+    with screen:
+        print("Connected to the QEMU display", file=log)
+        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        peer.sendall(b"OK\n" + greeting)
+        # No idle timeout on a static screen. Bound individual transfers so a
+        # stalled app cannot block power commands or the next viewer.
+        peer.settimeout(15)
+        screen.settimeout(15)
+        while True:
+            readable, _, _ = select.select([peer, screen], [], [])
+            for source in readable:
+                block = source.recv(128 * 1024)
+                if not block:
+                    return
+                (screen if source is peer else peer).sendall(block)
+
+
+def touch_events(old, new):
+    def event(kind, slot, tracking, axis="x", value=0):
+        return {"type": "mtt", "data": {"type": kind, "slot": slot,
+                "tracking-id": tracking, "axis": axis, "value": value}}
+    # QEMU 10.0/10.1's VirtIO MultiTouch advertises EV_KEY BTN_TOUCH.
+    # Android interprets contacts as hovering until that bit is pressed.
+    # Later QEMU releases no longer advertise mouse buttons on this device;
+    # an unmatched touch button on an unbound USB tablet is ignored.
+    events = []
+    if not old and new:
+        events.append({"type": "btn", "data": {"button": "touch", "down": True}})
+    events.extend(event("end", slot, -1) for slot in sorted(old.keys() - new.keys()))
+    for slot, (x, y) in sorted(new.items()):
+        if old.get(slot) == (x, y):
+            continue
+        events.extend([event("update" if slot in old else "begin", slot, slot),
+                       event("data", slot, slot, "x", x),
+                       event("data", slot, slot, "y", y)])
+    if old and not new:
+        events.append({"type": "btn", "data": {"button": "touch", "down": False}})
+    return events
+
+
+# X11 keysyms from the Java keyboard encoder; QMP qcodes are explicit and
+# never constructed from arbitrary guest/host strings.
+KEY_CODES = {
+    **{ord(c): c for c in "abcdefghijklmnopqrstuvwxyz0123456789"},
+    **dict(zip(map(ord, "`-=[]\\;',./ "), ("grave_accent", "minus", "equal", "bracket_left",
+                 "bracket_right", "backslash", "semicolon", "apostrophe", "comma", "dot", "slash", "spc"))),
+    0xff08: "backspace", 0xff09: "tab", 0xff0d: "ret", 0xff1b: "esc",
+    0xff50: "home", 0xff51: "left", 0xff52: "up", 0xff53: "right", 0xff54: "down",
+    0xff55: "pgup", 0xff56: "pgdn", 0xff57: "end", 0xff63: "insert",
+    0xffff: "delete", 0xff13: "pause", 0xff14: "scroll_lock", 0xff61: "print",
+    0xff7f: "num_lock", 0xffe1: "shift", 0xffe2: "shift_r", 0xffe3: "ctrl",
+    0xffe4: "ctrl_r", 0xffe5: "caps_lock", 0xffe9: "alt", 0xffea: "alt_r",
+    0xffeb: "meta_l", 0xffec: "meta_r", 0xff67: "menu",
+    **{0xffbe + n: f"f{n+1}" for n in range(12)},
+    **{0xffb0 + n: f"kp_{n}" for n in range(10)},
+    0xff8d: "kp_enter", 0xffaa: "kp_multiply", 0xffab: "kp_add",
+    0xffad: "kp_subtract", 0xffae: "kp_decimal", 0xffaf: "kp_divide",
+}
+
+
+def key_event(code, pressed, bound):
+    args = {"events": [{"type": "key", "data": {
+            "key": {"type": "qcode", "data": code}, "down": pressed}}]}
+    if bound:
+        args["device"] = SCREEN_ID
+    execute("input-send-event", args)
+
+
+def send_touch(events):
+    # The display binding matters: without it BTN_TOUCH can be delivered to
+    # the absolute USB tablet while the MT slot events reach another device.
+    execute("input-send-event", {"device": SCREEN_ID, "events": events})
+
+
+# Android-specific path: send complete gestures to Android's own input
+# service, bypassing the virtual HID/evdev device and driver stack entirely.
+# No root, no guest authorization changes, no TCP forwarding.
+ANDROID_CODES = {
+    **{c: c.upper() for c in "abcdefghijklmnopqrstuvwxyz0123456789"},
+    **{f"f{i}": f"F{i}" for i in range(1, 13)},
+    **{f"kp_{i}": f"NUMPAD_{i}" for i in range(10)},
+    **dict(zip(("left", "right", "up", "down", "ret", "backspace", "esc",
+        "spc", "space", "tab", "home", "end", "pgup", "pgdn", "delete", "insert",
+        "shift", "shift_r", "ctrl", "ctrl_r", "alt", "alt_r", "meta_l", "meta_r",
+        "caps_lock", "num_lock", "scroll_lock", "grave_accent", "minus", "equal",
+        "bracket_left", "bracket_right", "backslash", "semicolon", "apostrophe",
+        "comma", "dot", "slash", "kp_enter", "kp_add", "kp_subtract", "kp_multiply",
+        "kp_divide", "kp_decimal", "menu", "print", "pause"),
+        ("DPAD_LEFT", "DPAD_RIGHT", "DPAD_UP", "DPAD_DOWN", "ENTER", "DEL", "ESCAPE",
+        "SPACE", "SPACE", "TAB", "MOVE_HOME", "MOVE_END", "PAGE_UP", "PAGE_DOWN", "FORWARD_DEL", "INSERT",
+        "SHIFT_LEFT", "SHIFT_RIGHT", "CTRL_LEFT", "CTRL_RIGHT", "ALT_LEFT", "ALT_RIGHT", "META_LEFT", "META_RIGHT",
+        "CAPS_LOCK", "NUM_LOCK", "SCROLL_LOCK", "GRAVE", "MINUS", "EQUALS",
+        "LEFT_BRACKET", "RIGHT_BRACKET", "BACKSLASH", "SEMICOLON", "APOSTROPHE",
+        "COMMA", "PERIOD", "SLASH", "NUMPAD_ENTER", "NUMPAD_ADD", "NUMPAD_SUBTRACT", "NUMPAD_MULTIPLY",
+        "NUMPAD_DIVIDE", "NUMPAD_DOT", "MENU", "SYSRQ", "BREAK")))
+}
+MODIFIERS = {"shift", "shift_r", "ctrl", "ctrl_r", "alt", "alt_r", "meta_l", "meta_r"}
+
+
+class AndroidInput:
+    def __init__(self, binary, folder):
+        self.adb = shutil.which("adb")
+        self.folder = folder
+        # QEMU 10.2.1's hostfwd parser treats the first dash as the
+        # guest separator and requires an absolute Unix socket path.
+        # /proc/self/cwd resolves to our private directory in QEMU, without
+        # exposing the dash in ".pocket-twin" to the hostfwd parser.
+        self.endpoint = home / "adbguest.sock"
+        self.forward_path = "/proc/self/cwd/" + self.endpoint.name
+        self.server = home / "adb-server.sock"
+        self.target = "localfilesystem:" + str(self.endpoint)
+        self.env = {**os.environ, "ADB_SERVER_SOCKET": "localfilesystem:" + str(self.server)}
+        self.state = "Install android-tools in Termux and restart" if not self.adb else "Checking private ADB transport"
+        self.supported = False
+        self.online = False
+        self.size = (width, height)
+        self.jobs = queue.Queue(maxsize=64)
+        self.closed = threading.Event()
+        self.threads = []
+        if not self.adb:
             return
-        proof = client.recv(32)
-        mac = hmac.new(key, b"client" + challenge + request, hashlib.sha256)
-        if not hmac.compare_digest(proof, mac.digest()):
-            return
-        client.sendall(hmac.new(key, b"server" + challenge + request, hashlib.sha256).digest())
-        command = request[0]
-        if command == ord("V"):
-            while not ready.is_set():
-                client.sendall(b"WAIT " + launch_stage.encode() + b"\n")
-                time.sleep(0.4)
-            if failure:
-                client.sendall(b"PT_ERROR " + failure.encode() + b"\n")
+        for path in (self.endpoint, self.server):
+            path.unlink(missing_ok=True)
+        try:
+            test = subprocess.run([binary, "-machine", "virt", "-cpu", "cortex-a57",
+                "-m", "128", "-nodefaults", "-display", "none", "-serial", "none",
+                "-netdev", "user,id=ptprobe,restrict=on,hostfwd=unix:" + self.forward_path + "-:5555",
+                "-device", "virtio-net-pci,netdev=ptprobe,romfile=",
+
+                "-monitor", "stdio", "-S"], input=b"quit\n", capture_output=True, timeout=8)
+            self.supported = test.returncode == 0
+            if not self.supported:
+                print("Private forwarding probe:", test.stderr.decode(errors="replace")[-1000:], file=log)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.endpoint.unlink(missing_ok=True)
+        if not self.supported:
+            self.state = "Private ADB forwarding probe failed; using USB"
+        print("Android input:", self.state, file=log)
+        if self.supported:
+            print("Private Unix ADB forwarding supported", file=log)
+
+    def call(self, *args, timeout=6, guest=True):
+        if self.closed.is_set():
+            return None
+        try:
+            return subprocess.run([self.adb, * (["-s", self.target] if guest else []), *args],
+                env=self.env, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def shell(self, *args, timeout=8):
+        result = self.call("shell", *args, timeout=timeout)
+        return result.stdout.strip() if result and not result.returncode else None
+
+    def start(self):
+        for task in (self.connect, self.worker):
+            t = threading.Thread(target=task, daemon=True)
+            self.threads.append(t)
+            t.start()
+
+    def connect(self):
+        configured = False
+        while not self.closed.is_set():
+            if not self.online:
+                result = self.call("connect", self.target, guest=False)
+                answer = (result.stdout + result.stderr).lower() if result else ""
+                self.state = "ADB waiting for Android to boot"
+                if "auth" in answer:
+                    self.state = "ADB authorization needed inside Android"
+            result = self.call("get-state")
+            if result and "unauthorized" in (result.stdout + result.stderr).lower():
+                self.state = "ADB authorization needed inside Android"
+            is_device = bool(result and result.returncode == 0 and result.stdout.strip() == "device")
+            if is_device and not configured:
+                # wm size also proves the framework is alive, not just adbd.
+                reported = self.shell("wm", "size") if self.shell("getprop", "sys.boot_completed") == "1" else None
+                if reported and re.search(r"\d+x\d+", reported):
+                    try:
+                        self.configure_display(reported)
+                        configured = True
+                    except (OSError, ValueError) as error:
+                        print("Android display setup:", error, file=log)
+            self.online = is_device and configured
+            if self.online:
+                self.state = "Android input ready (private ADB)"
+            elif not is_device:
+                configured = False
+            self.closed.wait(3)
+
+    def configure_display(self, reported):
+        # Only Ultra changes a device setting, with a saved original override.
+        # Other profiles restore the user's pre-Ultra values.
+        saved = self.folder / "ultra-display.json"
+        if profile == "ultra":
+            if not saved.exists():
+                density = self.shell("wm", "density")
+                animations = [self.shell("settings", "get", "global", k) for k in
+                    ("window_animation_scale", "transition_animation_scale", "animator_duration_scale")]
+                if density is not None and all(v is not None for v in animations):
+                    original = {"size": reported, "density": density, "animations": animations}
+                    tmp = saved.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(original))
+                    tmp.replace(saved)
+            if saved.exists():
+                self.shell("wm", "size", "480x854")
+                self.shell("wm", "density", "220")
+                # Turn off Android's framework transitions in Ultra.
+                for k in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+                    self.shell("settings", "put", "global", k, "0")
+        elif saved.exists():
+            try:
+                old = json.loads(saved.read_text())
+                restored = True
+                for cmd, field, pattern in (("size", "size", r"Override size: (\d+x\d+)"),
+                                                ("density", "density", r"Override density: (\d+)")):
+                    match = re.search(pattern, old[field])
+                    restored &= self.shell("wm", cmd, match.group(1) if match else "reset") is not None
+                for k, val in zip(("window_animation_scale", "transition_animation_scale", "animator_duration_scale"), old["animations"]):
+                    if val == "null":
+                        restored &= self.shell("settings", "delete", "global", k) is not None
+                    elif re.fullmatch(r"\d+(?:\.\d+)?", val):
+                        restored &= self.shell("settings", "put", "global", k, val) is not None
+                    else:
+                        restored = False
+                if restored:
+                    saved.unlink()
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        current = self.shell("wm", "size") or reported
+        sizes = re.findall(r"(\d+)x(\d+)", current)
+        if sizes:
+            self.size = tuple(map(int, sizes[-1]))
+
+    def submit(self, *args):
+        if not self.online:
+            input_stats["adb_failed"] += 1
+            return False
+        try:
+            self.jobs.put_nowait(args)
+            return True
+        except queue.Full:
+            input_stats["adb_failed"] += 1
+            return False
+
+    def worker(self):
+        while not self.closed.is_set():
+            try:
+                args = self.jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if not self.online or self.shell("cmd", "input", *args) is None:
+                input_stats["adb_failed"] += 1
+            else:
+                input_stats["adb_ok"] += 1
+
+    def point(self, xy, viewport):
+        w, h = self.size
+        if (viewport[0] > viewport[1]) != (w > h):
+            w, h = h, w
+        return (round(xy[0] * (w - 1) / 32767), round(xy[1] * (h - 1) / 32767))
+
+    def gesture(self, start, end, elapsed, viewport):
+        x, y = self.point(start, viewport)
+        ex, ey = self.point(end, viewport)
+        ms = max(50, min(2000, round(elapsed * 1000)))
+        if abs(x-ex) + abs(y-ey) < 6 and ms < 450:
+            return self.submit("touchscreen", "tap", str(x), str(y))
+        return self.submit("touchscreen", "swipe", str(x), str(y), str(ex), str(ey), str(ms))
+
+    def close(self):
+        self.closed.set()
+        for task in self.threads:
+            task.join(timeout=2)
+        if self.supported:
+            # Kill only our isolated ADB server, never the user's default server.
+            try:
+                subprocess.run([self.adb, "kill-server"], env=self.env, capture_output=True, timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for path in (self.endpoint, self.server):
+            path.unlink(missing_ok=True)
+
+
+def touch_session(peer):
+    # One authenticated controller at a time. Each frame is the entire set
+    # of fingers currently touching the screen, including an empty release.
+    if not touch_lock.acquire(timeout=2):
+        respond(peer, "The touchscreen is already connected. Reconnect the viewer.")
+        return
+    previous = {}
+    mouse_mask = 0
+    mouse_x = mouse_y = 0
+    mouse_selected = False
+    held_keys = set()
+    android_held = set()
+    start_point = None
+    start_time = 0
+    android_mouse = False
+    viewport = (width, height)
+
+    def mouse_events(x, y, mask, old, wheel=0):
+        events = [{"type": "abs", "data": {"axis": "x", "value": x}},
+                  {"type": "abs", "data": {"axis": "y", "value": y}}]
+        for bit, name in ((1, "left"), (2, "middle"), (4, "right")):
+            if (mask ^ old) & bit:
+                events.append({"type": "btn", "data": {"button": name, "down": bool(mask & bit)}})
+        for _ in range(abs(wheel)):
+            for down in (True, False):
+                events.append({"type": "btn", "data": {"button": "wheel-up" if wheel > 0 else "wheel-down", "down": down}})
+        return events
+
+    try:
+        respond(peer, "OK")
+        peer.sendall(b"2" if bridge else b"1" if touch_available else b"0")
+        peer.settimeout(None)
+        while True:
+            count = receive(peer, 1)[0]
+            if count == 20:
+                viewport = struct.unpack(">HH", receive(peer, 4))
+                if not all(0 < x <= 8192 for x in viewport):
+                    raise ValueError("Invalid display dimensions")
+                peer.sendall(b"1")
+                continue
+            if count in (18, 19):
+                length = struct.unpack(">H", receive(peer, 2))[0]
+                if not 1 <= length <= 32:
+                    raise ValueError("Invalid keyboard batch size")
+                data = receive(peer, length * 8)
+                strokes = []
+                for kind, down, reserved, symbol in struct.iter_unpack(">BBHI", data):
+                    if kind != 4 or down > 1 or reserved != 0 or symbol not in KEY_CODES:
+                        raise ValueError("Invalid guest key event")
+                    strokes.append((KEY_CODES[symbol], bool(down)))
+                input_stats["keys"] += len(strokes)
+                if bridge and bridge.online and not held_keys:
+                    for code, down in strokes:
+                        if down:
+                            android_held.add(code)
+                        elif code in android_held:
+                            if code not in MODIFIERS and code in ANDROID_CODES:
+                                combo = [ANDROID_CODES[k] for k in sorted(android_held & MODIFIERS)]
+                                sequence = ["KEYCODE_" + k for k in combo + [ANDROID_CODES[code]]]
+                                bridge.submit("keycombination" if combo else "keyevent", *sequence)
+                            android_held.discard(code)
+                    peer.sendall(b"1")
+                    continue
+                android_held.clear()
+                bound = count == 18 and keyboard_available
+                try:
+                    for code, down in strokes:
+                        with qmp_lock:
+                            key_event(code, down, bound)
+                        if down:
+                            held_keys.add((code, bound))
+                        else:
+                            held_keys.discard((code, bound))
+                        # Separate SYN_REPORTs and give the guest time to consume
+                        # a press before releasing it, including USB HID polls.
+                        time.sleep(0.015)
+                    peer.sendall(b"1")
+                except RuntimeError as error:
+                    print("Keyboard delivery failed:", error, file=log)
+                    peer.sendall(b"0")
+                continue
+            if count == 17:
+                mask, x, y, wheel = struct.unpack(">BHHb", receive(peer, 6))
+                if mask > 7 or x > 32767 or y > 32767 or abs(wheel) > 12:
+                    raise ValueError("Invalid mouse packet")
+                if mask != mouse_mask or wheel:
+                    input_stats["mouse"] += 1
+                if bridge and (android_mouse or (bridge.online and not mouse_mask)):
+                    # Latch the chosen backend for the entire press so an
+                    # ADB connection appearing mid-gesture can't split it.
+                    if mask & 1 and not mouse_mask & 1:
+                        start_point, start_time = (x, y), time.monotonic()
+                        android_mouse = True
+                    if not mask & 1 and mouse_mask & 1 and start_point is not None:
+                        bridge.gesture(start_point, (x, y), time.monotonic() - start_time, viewport)
+                        start_point = None
+                    if mask & 4 and not mouse_mask & 4:
+                        bridge.submit("keyevent", "KEYCODE_BACK")
+                        android_mouse = True
+                    if mask & 2 and not mouse_mask & 2:
+                        bridge.submit("keyevent", "KEYCODE_HOME")
+                        android_mouse = True
+                    if wheel:
+                        step = min(12000, abs(wheel) * 2800)
+                        bridge.gesture((x, 16384), (x, 16384 + (step if wheel > 0 else -step)), 0.24, viewport)
+                    android_mouse = bool(mask)
+                    mouse_mask, mouse_x, mouse_y = mask, x, y
+                    peer.sendall(b"1")
+                    continue
+                try:
+                    with qmp_lock:
+                        # In some QEMU versions the multitouch device accepts
+                        # button events too. Select the tablet before sending
+                        # mouse events so clicks and coordinates reach one device.
+                        if not mouse_selected or (mask and not mouse_mask):
+                            mice = execute("query-mice")
+                            tablet = next((m for m in mice if m["absolute"] and "tablet" in m["name"].lower()), None)
+                            if tablet is None:
+                                raise RuntimeError("No absolute pointing device")
+                            execute("human-monitor-command", {"command-line": f"mouse_set {tablet['index']}"})
+                            mouse_selected = True
+                        execute("input-send-event", {"events": mouse_events(x, y, mask, mouse_mask, wheel)})
+                    mouse_mask, mouse_x, mouse_y = mask, x, y
+                    peer.sendall(b"1")
+                except RuntimeError:
+                    peer.sendall(b"0")
+                continue
+            if 11 <= count <= 16:
+                input_stats["keys"] += 1
+                if bridge and bridge.online:
+                    bridge.submit("keyevent", "KEYCODE_" + ("BACK", "HOME", "APP_SWITCH",
+                        "VOLUME_UP", "VOLUME_DOWN", "POWER")[count-11])
+                    peer.sendall(b"1")
+                    continue
+                keys = {11: ["ac_back"], 12: ["ac_home"], 13: ["alt", "tab"],
+                        14: ["volumeup"], 15: ["volumedown"], 16: ["power"]}[count]
+                try:
+                    with qmp_lock:
+                        if keyboard_available:
+                            # Android-specific keys are delivered through the
+                            # virtual evdev keyboard, not USB keyboard scancodes.
+                            for code in keys:
+                                key_event(code, True, True)
+                            time.sleep(0.055)
+                            for code in reversed(keys):
+                                key_event(code, False, True)
+                        else:
+                            execute("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys],
+                                                 "hold-time": 60})
+                    peer.sendall(b"1")
+                except RuntimeError:
+                    peer.sendall(b"0")
+                continue
+            if count > 10:
+                raise ValueError("Invalid touchscreen contact count")
+            frame = {}
+            for slot, x, y in struct.iter_unpack(">BHH", receive(peer, count * 5)):
+                if slot >= 10 or slot in frame or x > 32767 or y > 32767:
+                    raise ValueError("Invalid touchscreen contact")
+                frame[slot] = (x, y)
+            input_stats["touch"] += 1
+            events = touch_events(previous, frame)
+            if not touch_available and count:
+                peer.sendall(b"0")
+                continue
+            if events:
+                try:
+                    with qmp_lock:
+                        send_touch(events)
+                except RuntimeError as error:
+                    print("Touch delivery failed:", error, file=log)
+                    # Firmware or a guest without an active input driver.
+                    peer.sendall(b"0")
+                    continue
+            previous = frame
+            peer.sendall(b"1")
+    finally:
+        try:
+            if previous:
+                with qmp_lock:
+                    send_touch(touch_events(previous, {}))
+            if mouse_mask and not android_mouse:
+                with qmp_lock:
+                    execute("input-send-event", {"events": mouse_events(mouse_x, mouse_y, 0, mouse_mask)})
+        except (RuntimeError, OSError, EOFError):
+            pass
+        finally:
+            for code, bound in held_keys:
+                try:
+                    with qmp_lock:
+                        key_event(code, False, bound)
+                except (RuntimeError, OSError, EOFError):
+                    pass
+            touch_lock.release()
+
+
+def serve(peer):
+    try:
+        with peer:
+            peer.settimeout(5)
+            command = authenticate(peer)
+            if command == b"V":
+                print("Viewer authenticated", file=log)
+                while not ready.is_set():
+                    respond(peer, "WAIT " + launch_stage)
+                    ready.wait(1.5)
+            elif not ready.is_set():
+                respond(peer, launch_stage)
                 return
-            client.sendall(b"OK\n")
-            # Hand the connected socket to the display server.
-            # The rest of the protocol is RFB after this point.
-            # (Implementation continues with display proxy, omitted for brevity in this example but present in full file)
-        elif command == ord("S"):
-            client.sendall(b"OK\n")
-            client.sendall(b"A0" if boot == "arm64" else b"X0")
-        elif command == ord("B"):
-            client.sendall(b"OK\n")
-            client.sendall(phase)
-        elif command == ord("E"):
-            client.sendall(b"OK\n")
-            client.sendall(f"{accelerator} · {cores} vCPU · {tb_cache} MiB TCG cache\n".encode())
-        elif command == ord("D"):
-            client.sendall(b"OK\n")
-            client.sendall(f"touch={touch_available} keys={keyboard_available} mode={input_mode}\n".encode())
-        elif command == ord("Q"):
-            client.sendall(b"OK\n")
-            stopped.set()
-        else:
-            client.sendall(b"Unknown command\n")
-    except Exception as error:
-        print("Local console:", repr(error), file=log)
+            if failure:
+                respond(peer, failure)
+                return
+            if command == b"V":
+                relay_display(peer)
+                return
+            if command in (b"T", b"I"):
+                touch_session(peer)
+                return
+            if command == b"S":
+                respond(peer, "OK")
+                peer.sendall((b"A" if boot == "arm64" else b"X") + (b"1" if network == "on" else b"0"))
+                return
+            if command == b"D":
+                respond(peer, "OK")
+                state = bridge.state if bridge else ("Native VirtIO input" if touch_available else "USB input")
+                respond(peer, f"{state}; " + ", ".join(f"{k}={v}" for k,v in input_stats.items()))
+                return
+            if command == b"E":
+                respond(peer, "OK")
+                description = (f"{accelerator} · {cores} vCPU · {width}×{height} requested" + (f" · {tb_cache} MiB TB cache" if accelerator == "TCG" else "")
+                               if boot == "arm64" else "TCG · 2 vCPU")
+                respond(peer, description)
+                return
+            if command == b"B":
+                respond(peer, "OK")
+                peer.sendall(phase if boot == "arm64" else b"-")
+                return
+            with qmp_lock:
+                if command in (b"P", b"Q"):
+                    execute("system_powerdown" if command == b"P" else "quit")
+                    respond(peer, "OK")
+    except (OSError, EOFError, RuntimeError, ValueError) as error:
+        if not isinstance(error, (BrokenPipeError, ConnectionResetError, EOFError)):
+            print("Local console:", repr(error), file=log)
     finally:
         slots.release()
-        client.close()
 
 
 def accept_connections():
@@ -520,3 +1089,4 @@ finally:
         bridge.close()
     if named_display:
         display.unlink(missing_ok=True)
+
