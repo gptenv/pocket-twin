@@ -370,6 +370,27 @@ def watch_boot(channel):
                 print("ARM64 boot +%ds: %s" % (time.monotonic() - boot_origin, PHASE_LABELS[phase]), file=log)
 
 
+def nudge_firmware():
+    """If the UEFI menu is waiting, send Enter to accept the default entry."""
+    # Give the firmware time to display the menu on slow TCG.
+    time.sleep(45)
+    for _ in range(3):
+        if phase != b"F" or stopped.is_set():
+            return
+        try:
+            with qmp_lock:
+                # QEMU qcode for Return/Enter
+                execute("input-send-event", {"events": [{"type": "key", "data": {
+                    "key": {"type": "qcode", "data": "ret"}, "down": True}}]})
+                time.sleep(0.05)
+                execute("input-send-event", {"events": [{"type": "key", "data": {
+                    "key": {"type": "qcode", "data": "ret"}, "down": False}}]})
+            print("Sent Enter to advance UEFI/boot menu", file=log)
+        except Exception as error:
+            print("Firmware nudge failed:", error, file=log)
+        time.sleep(15)
+
+
 def start():
     global named_display, touch_available, keyboard_available
     args = arm_args() if boot == "arm64" else x86_args()
@@ -1087,6 +1108,8 @@ def launch():
         execute("qmp_capabilities")
         qmp.settimeout(4)
         print("QEMU monitor ready", file=log)
+        if boot == "arm64":
+            threading.Thread(target=nudge_firmware, daemon=True).start()
         if bridge and bridge.supported:
             bridge.start()
     except Exception as error:

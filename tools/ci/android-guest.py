@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix="pt-") as temp:
     def adb(*args, timeout=60):
         return subprocess.check_output(["adb", "-s", target, *args], env=env, text=True, timeout=timeout)
     try:
-        deadline = time.monotonic() + 1800
+        deadline = time.monotonic() + 2400
         while time.monotonic() < deadline and runtime.poll() is None:
             try:
                 status = diag()
