@@ -711,11 +711,14 @@ class AndroidInput:
                 print("ADB offline detail:", detail[:200], file=log)
                 if offline_since is None:
                     offline_since = time.monotonic()
-                elif time.monotonic() - offline_since >= 30 and phase == b"D":
+                elif time.monotonic() - offline_since >= 15 and phase == b"D":
                     print("Restarting private ADB server after prolonged offline", file=log)
                     self.call("kill-server", guest=False)
+                    time.sleep(1)
+                    # Explicitly start the server so the next connect is clean.
+                    self.call("start-server", guest=False)
                     offline_since = None
-                elif time.monotonic() - offline_since >= 20:
+                elif time.monotonic() - offline_since >= 10:
                     self.call("disconnect", self.target, guest=False)
                     offline_since = None
             else:
