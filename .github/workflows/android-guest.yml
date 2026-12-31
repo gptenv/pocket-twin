@@ -1,1 +1,29 @@
-PLACEHOLDER
+name: Real LineageOS input integration
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - app/src/main/assets/vm.py
+      - tools/ci/android-guest.py
+      - .github/workflows/android-guest.yml
+permissions:
+  contents: read
+jobs:
+  lineage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install guest runtime
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-efi-aarch64 qemu-utils adb
+      - name: Fetch pinned ARM64 image
+        run: |
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/arm64.zip" https://github.com/jqssun/android-lineage-qemu/releases/download/v2026.12.17/UTM-VM-lineage-24.0-20261217-jqssun-virtio_arm64only.zip
+          printf '%s  %s\n' 0368b4352f31998647d48e1ddb6a907ac455fa4167751993f562070e669791a4 "$RUNNER_TEMP/arm64.zip" | sha256sum -c -
+      - name: Verify a guest Android Settings tap
+        run: POCKET_TWIN_ARM_ZIP="$RUNNER_TEMP/arm64.zip" python3 tools/ci/android-guest.py
