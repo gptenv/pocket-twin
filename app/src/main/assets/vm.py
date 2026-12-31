@@ -708,8 +708,13 @@ class AndroidInput:
             detail = (result.stdout + result.stderr).lower() if result else ""
             if "offline" in detail:
                 self.state = "Guest ADB offline, waiting for Android"
+                print("ADB offline detail:", detail[:200], file=log)
                 if offline_since is None:
                     offline_since = time.monotonic()
+                elif time.monotonic() - offline_since >= 30 and phase == b"D":
+                    print("Restarting private ADB server after prolonged offline", file=log)
+                    self.call("kill-server", guest=False)
+                    offline_since = None
                 elif time.monotonic() - offline_since >= 20:
                     self.call("disconnect", self.target, guest=False)
                     offline_since = None
