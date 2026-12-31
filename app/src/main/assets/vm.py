@@ -5,6 +5,8 @@ import hashlib
 import hmac
 import json
 import os
+import queue
+import re
 from pathlib import Path
 import secrets
 import select
@@ -26,13 +28,15 @@ os.chdir(home)
 port, boot, memory, network = sys.argv[1:5]
 profile = sys.argv[5] if len(sys.argv) > 5 else "balanced"
 acceleration = sys.argv[6] if len(sys.argv) > 6 else "auto"
+input_mode = sys.argv[7] if len(sys.argv) > 7 else "native"
 PROFILES = {
+    "ultra": (480, 854, 4),
     "fast": (640, 1136, 4),
     "balanced": (720, 1280, 4),
     "parallel": (720, 1280, 6),
     "quiet": (640, 1136, 2),
 }
-if profile not in PROFILES or acceleration not in ("auto", "tcg"):
+if profile not in PROFILES or acceleration not in ("auto", "tcg") or input_mode not in ("native", "android", "usb"):
     raise ValueError("Invalid performance options")
 width, height, cores = PROFILES[profile]
 accelerator = "TCG"
@@ -73,6 +77,9 @@ display = Path("display-" + secrets.token_hex(8) + ".sock")
 named_display = False
 touch_available = False
 keyboard_available = False
+bridge = None
+input_stats = {"touch": 0, "mouse": 0, "keys": 0, "adb_ok": 0, "adb_failed": 0}
+tb_cache = 384
 SCREEN_ID = "pt-screen"
 touch_lock = threading.Lock()
 guest = None
@@ -214,7 +221,7 @@ def display_disk(folder):
 
 
 def arm_acceleration(binary):
-    global accelerator
+    global accelerator, tb_cache
     # Probe with no disks, no network and a paused minimal guest. A listed
     # accelerator alone is insufficient: Android SELinux/permissions usually
     # prevent ordinary Termux processes from opening /dev/kvm.
@@ -233,11 +240,19 @@ def arm_acceleration(binary):
             pass
     accelerator = "TCG"
     print("Using multithreaded TCG CPU emulation (KVM unavailable or disabled)", file=log)
-    return ["-machine", "virt,gic-version=3", "-accel", "tcg,thread=multi,tb-size=384",
+    # A larger translated-code cache reduces recompilation of Android's
+    # framework. Do not reserve it on a memory-constrained host.
+    try:
+        available = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text()).group(1)) // 1024
+    except (OSError, AttributeError, ValueError):
+        available = 0
+    tb_cache = 1024 if available >= int(memory) + 2304 else 512 if available >= int(memory) + 1024 else 384
+    return ["-machine", "virt,gic-version=3", "-accel", f"tcg,thread=multi,tb-size={tb_cache}",
             "-cpu", "max,pauth-impdef=on"]
 
 
 def arm_args():
+    global bridge
     binary = shutil.which("qemu-system-aarch64")
     if not binary:
         raise RuntimeError("Install qemu-system-aarch64-headless and qemu-common in Termux.")
@@ -259,6 +274,11 @@ def arm_args():
     identity = uuid.UUID((folder / "machine.uuid").read_text().strip())
     net = "user,model=virtio-net-pci,mac=52:54:00:" + identity.bytes[-3:].hex(":")
     engine = arm_acceleration(binary)
+    if input_mode == "android":
+        bridge = AndroidInput(binary, folder)
+        if bridge.supported:
+            # ADB stays on a private Unix socket even when Internet is disabled.
+            net += (",restrict=on" if network == "off" else "") + ",hostfwd=unix:" + str(bridge.endpoint) + "-:5555"
     return [binary, "-name", "PocketTwinArm", *engine,
             "-smp", str(cores), "-m", memory, "-uuid", str(identity),
             "-object", "iothread,id=pt-disk",
@@ -270,7 +290,8 @@ def arm_args():
             "-device", "virtio-blk-pci,drive=b,iothread=pt-disk",
             "-device", f"virtio-gpu-pci,id=pt-screen,xres={width},yres={height}", "-device", "virtio-rng-pci",
             "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet",
-            "-nic", net if network == "on" else "none"]
+            *([] if input_mode == "native" else ["-device", "usb-mouse"]),
+            "-nic", net if network == "on" or (bridge and bridge.supported) else "none"]
 
 
 def x86_args():
@@ -342,6 +363,8 @@ def start():
     except (OSError, subprocess.SubprocessError):
         touch_available = False
         keyboard_available = False
+    if boot == "arm64" and input_mode != "native":
+        touch_available = keyboard_available = False
     # Bind the direct input devices to the display. QMP events addressed to
     # this display favor the bound device; unaddressed mouse and compatibility
     # keyboard events use the unbound USB/PS2 devices. This also routes BTN_TOUCH
@@ -535,6 +558,207 @@ def send_touch(events):
     execute("input-send-event", {"device": SCREEN_ID, "events": events})
 
 
+# Android-specific path: send complete gestures to Android's own input
+# service, bypassing the virtual HID/evdev device and driver stack entirely.
+# No root, no guest authorization changes, no TCP forwarding.
+ANDROID_CODES = {
+    **{c: c.upper() for c in "abcdefghijklmnopqrstuvwxyz0123456789"},
+    **{f"f{i}": f"F{i}" for i in range(1, 13)},
+    **{f"kp_{i}": f"NUMPAD_{i}" for i in range(10)},
+    **dict(zip(("left", "right", "up", "down", "ret", "backspace", "esc",
+        "spc", "space", "tab", "home", "end", "pgup", "pgdn", "delete", "insert",
+        "shift", "shift_r", "ctrl", "ctrl_r", "alt", "alt_r", "meta_l", "meta_r",
+        "caps_lock", "num_lock", "scroll_lock", "grave_accent", "minus", "equal",
+        "bracket_left", "bracket_right", "backslash", "semicolon", "apostrophe",
+        "comma", "dot", "slash", "kp_enter", "kp_add", "kp_subtract", "kp_multiply",
+        "kp_divide", "kp_decimal", "menu", "print", "pause"),
+        ("DPAD_LEFT", "DPAD_RIGHT", "DPAD_UP", "DPAD_DOWN", "ENTER", "DEL", "ESCAPE",
+        "SPACE", "SPACE", "TAB", "MOVE_HOME", "MOVE_END", "PAGE_UP", "PAGE_DOWN", "FORWARD_DEL", "INSERT",
+        "SHIFT_LEFT", "SHIFT_RIGHT", "CTRL_LEFT", "CTRL_RIGHT", "ALT_LEFT", "ALT_RIGHT", "META_LEFT", "META_RIGHT",
+        "CAPS_LOCK", "NUM_LOCK", "SCROLL_LOCK", "GRAVE", "MINUS", "EQUALS",
+        "LEFT_BRACKET", "RIGHT_BRACKET", "BACKSLASH", "SEMICOLON", "APOSTROPHE",
+        "COMMA", "PERIOD", "SLASH", "NUMPAD_ENTER", "NUMPAD_ADD", "NUMPAD_SUBTRACT", "NUMPAD_MULTIPLY",
+        "NUMPAD_DIVIDE", "NUMPAD_DOT", "MENU", "SYSRQ", "BREAK")))
+}
+MODIFIERS = {"shift", "shift_r", "ctrl", "ctrl_r", "alt", "alt_r", "meta_l", "meta_r"}
+
+
+class AndroidInput:
+    def __init__(self, binary, folder):
+        self.adb = shutil.which("adb")
+        self.folder = folder
+        self.endpoint = home / "adb-guest.sock"
+        self.server = home / "adb-server.sock"
+        self.target = "localfilesystem:" + str(self.endpoint)
+        self.env = {**os.environ, "ADB_SERVER_SOCKET": "localfilesystem:" + str(self.server)}
+        self.state = "Install android-tools in Termux and restart" if not self.adb else "Checking private ADB transport"
+        self.supported = False
+        self.online = False
+        self.size = (width, height)
+        self.jobs = queue.Queue(maxsize=64)
+        self.closed = threading.Event()
+        self.threads = []
+        if not self.adb:
+            return
+        for path in (self.endpoint, self.server):
+            path.unlink(missing_ok=True)
+        try:
+            test = subprocess.run([binary, "-machine", "virt", "-cpu", "cortex-a57",
+                "-m", "128", "-nodefaults", "-display", "none", "-serial", "none",
+                "-nic", "user,model=virtio-net-pci,restrict=on,hostfwd=unix:" + str(self.endpoint) + "-:5555",
+                "-monitor", "stdio", "-S"], input=b"quit\n", capture_output=True, timeout=8)
+            self.supported = test.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.endpoint.unlink(missing_ok=True)
+        if not self.supported:
+            self.state = "QEMU lacks private Unix ADB forwarding; using USB"
+        print("Android input:", self.state, file=log)
+        if self.supported:
+            print("Private Unix ADB forwarding supported", file=log)
+
+    def call(self, *args, timeout=6, guest=True):
+        if self.closed.is_set():
+            return None
+        try:
+            return subprocess.run([self.adb, * (["-s", self.target] if guest else []), *args],
+                env=self.env, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def shell(self, *args, timeout=8):
+        result = self.call("shell", *args, timeout=timeout)
+        return result.stdout.strip() if result and not result.returncode else None
+
+    def start(self):
+        for task in (self.connect, self.worker):
+            t = threading.Thread(target=task, daemon=True)
+            self.threads.append(t)
+            t.start()
+
+    def connect(self):
+        configured = False
+        while not self.closed.is_set():
+            if not self.online:
+                result = self.call("connect", self.target, guest=False)
+                answer = (result.stdout + result.stderr).lower() if result else ""
+                self.state = "ADB waiting for Android to boot"
+                if "auth" in answer:
+                    self.state = "ADB authorization needed inside Android"
+            result = self.call("get-state")
+            if result and "unauthorized" in (result.stdout + result.stderr).lower():
+                self.state = "ADB authorization needed inside Android"
+            is_device = bool(result and result.returncode == 0 and result.stdout.strip() == "device")
+            if is_device and not configured:
+                # wm size also proves the framework is alive, not just adbd.
+                reported = self.shell("wm", "size") if self.shell("getprop", "sys.boot_completed") == "1" else None
+                if reported and re.search(r"\d+x\d+", reported):
+                    try:
+                        self.configure_display(reported)
+                        configured = True
+                    except (OSError, ValueError) as error:
+                        print("Android display setup:", error, file=log)
+            self.online = is_device and configured
+            if self.online:
+                self.state = "Android input ready (private ADB)"
+            elif not is_device:
+                configured = False
+            self.closed.wait(3)
+
+    def configure_display(self, reported):
+        # Only Ultra changes a device setting, with a saved original override.
+        # Other profiles restore the user's pre-Ultra values.
+        saved = self.folder / "ultra-display.json"
+        if profile == "ultra":
+            if not saved.exists():
+                density = self.shell("wm", "density")
+                animations = [self.shell("settings", "get", "global", k) for k in
+                    ("window_animation_scale", "transition_animation_scale", "animator_duration_scale")]
+                if density is not None and all(v is not None for v in animations):
+                    original = {"size": reported, "density": density, "animations": animations}
+                    tmp = saved.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(original))
+                    tmp.replace(saved)
+            if saved.exists():
+                self.shell("wm", "size", "480x854")
+                self.shell("wm", "density", "220")
+                # Turn off Android's framework transitions in Ultra.
+                for k in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+                    self.shell("settings", "put", "global", k, "0")
+        elif saved.exists():
+            try:
+                old = json.loads(saved.read_text())
+                restored = True
+                for cmd, field, pattern in (("size", "size", r"Override size: (\d+x\d+)"),
+                                                ("density", "density", r"Override density: (\d+)")):
+                    match = re.search(pattern, old[field])
+                    restored &= self.shell("wm", cmd, match.group(1) if match else "reset") is not None
+                for k, val in zip(("window_animation_scale", "transition_animation_scale", "animator_duration_scale"), old["animations"]):
+                    if val == "null":
+                        restored &= self.shell("settings", "delete", "global", k) is not None
+                    elif re.fullmatch(r"\d+(?:\.\d+)?", val):
+                        restored &= self.shell("settings", "put", "global", k, val) is not None
+                    else:
+                        restored = False
+                if restored:
+                    saved.unlink()
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        current = self.shell("wm", "size") or reported
+        sizes = re.findall(r"(\d+)x(\d+)", current)
+        if sizes:
+            self.size = tuple(map(int, sizes[-1]))
+
+    def submit(self, *args):
+        if not self.online:
+            input_stats["adb_failed"] += 1
+            return False
+        try:
+            self.jobs.put_nowait(args)
+            return True
+        except queue.Full:
+            input_stats["adb_failed"] += 1
+            return False
+
+    def worker(self):
+        while not self.closed.is_set():
+            try:
+                args = self.jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if not self.online or self.shell("cmd", "input", *args) is None:
+                input_stats["adb_failed"] += 1
+            else:
+                input_stats["adb_ok"] += 1
+
+    def point(self, xy, viewport):
+        w, h = self.size
+        if (viewport[0] > viewport[1]) != (w > h):
+            w, h = h, w
+        return (round(xy[0] * (w - 1) / 32767), round(xy[1] * (h - 1) / 32767))
+
+    def gesture(self, start, end, elapsed, viewport):
+        x, y = self.point(start, viewport)
+        ex, ey = self.point(end, viewport)
+        ms = max(50, min(2000, round(elapsed * 1000)))
+        if abs(x-ex) + abs(y-ey) < 6 and ms < 450:
+            return self.submit("touchscreen", "tap", str(x), str(y))
+        return self.submit("touchscreen", "swipe", str(x), str(y), str(ex), str(ey), str(ms))
+
+    def close(self):
+        self.closed.set()
+        for task in self.threads:
+            task.join(timeout=2)
+        if self.supported:
+            # Kill only our isolated ADB server, never the user's default server.
+            try:
+                subprocess.run([self.adb, "kill-server"], env=self.env, capture_output=True, timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for path in (self.endpoint, self.server):
+            path.unlink(missing_ok=True)
+
+
 def touch_session(peer):
     # One authenticated controller at a time. Each frame is the entire set
     # of fingers currently touching the screen, including an empty release.
@@ -546,6 +770,11 @@ def touch_session(peer):
     mouse_x = mouse_y = 0
     mouse_selected = False
     held_keys = set()
+    android_held = set()
+    start_point = None
+    start_time = 0
+    android_mouse = False
+    viewport = (width, height)
 
     def mouse_events(x, y, mask, old, wheel=0):
         events = [{"type": "abs", "data": {"axis": "x", "value": x}},
@@ -560,10 +789,16 @@ def touch_session(peer):
 
     try:
         respond(peer, "OK")
-        peer.sendall(b"1" if touch_available else b"0")
+        peer.sendall(b"2" if bridge else b"1" if touch_available else b"0")
         peer.settimeout(None)
         while True:
             count = receive(peer, 1)[0]
+            if count == 20:
+                viewport = struct.unpack(">HH", receive(peer, 4))
+                if not all(0 < x <= 8192 for x in viewport):
+                    raise ValueError("Invalid display dimensions")
+                peer.sendall(b"1")
+                continue
             if count in (18, 19):
                 length = struct.unpack(">H", receive(peer, 2))[0]
                 if not 1 <= length <= 32:
@@ -574,6 +809,20 @@ def touch_session(peer):
                     if kind != 4 or down > 1 or reserved != 0 or symbol not in KEY_CODES:
                         raise ValueError("Invalid guest key event")
                     strokes.append((KEY_CODES[symbol], bool(down)))
+                input_stats["keys"] += len(strokes)
+                if bridge and bridge.online and not held_keys:
+                    for code, down in strokes:
+                        if down:
+                            android_held.add(code)
+                        elif code in android_held:
+                            if code not in MODIFIERS and code in ANDROID_CODES:
+                                combo = [ANDROID_CODES[k] for k in sorted(android_held & MODIFIERS)]
+                                sequence = ["KEYCODE_" + k for k in combo + [ANDROID_CODES[code]]]
+                                bridge.submit("keycombination" if combo else "keyevent", *sequence)
+                            android_held.discard(code)
+                    peer.sendall(b"1")
+                    continue
+                android_held.clear()
                 bound = count == 18 and keyboard_available
                 try:
                     for code, down in strokes:
@@ -595,6 +844,30 @@ def touch_session(peer):
                 mask, x, y, wheel = struct.unpack(">BHHb", receive(peer, 6))
                 if mask > 7 or x > 32767 or y > 32767 or abs(wheel) > 12:
                     raise ValueError("Invalid mouse packet")
+                if mask != mouse_mask or wheel:
+                    input_stats["mouse"] += 1
+                if bridge and (android_mouse or (bridge.online and not mouse_mask)):
+                    # Latch the chosen backend for the entire press so an
+                    # ADB connection appearing mid-gesture can't split it.
+                    if mask & 1 and not mouse_mask & 1:
+                        start_point, start_time = (x, y), time.monotonic()
+                        android_mouse = True
+                    if not mask & 1 and mouse_mask & 1 and start_point is not None:
+                        bridge.gesture(start_point, (x, y), time.monotonic() - start_time, viewport)
+                        start_point = None
+                    if mask & 4 and not mouse_mask & 4:
+                        bridge.submit("keyevent", "KEYCODE_BACK")
+                        android_mouse = True
+                    if mask & 2 and not mouse_mask & 2:
+                        bridge.submit("keyevent", "KEYCODE_HOME")
+                        android_mouse = True
+                    if wheel:
+                        step = min(12000, abs(wheel) * 2800)
+                        bridge.gesture((x, 16384), (x, 16384 + (step if wheel > 0 else -step)), 0.24, viewport)
+                    android_mouse = bool(mask)
+                    mouse_mask, mouse_x, mouse_y = mask, x, y
+                    peer.sendall(b"1")
+                    continue
                 try:
                     with qmp_lock:
                         # In some QEMU versions the multitouch device accepts
@@ -614,6 +887,12 @@ def touch_session(peer):
                     peer.sendall(b"0")
                 continue
             if 11 <= count <= 16:
+                input_stats["keys"] += 1
+                if bridge and bridge.online:
+                    bridge.submit("keyevent", "KEYCODE_" + ("BACK", "HOME", "APP_SWITCH",
+                        "VOLUME_UP", "VOLUME_DOWN", "POWER")[count-11])
+                    peer.sendall(b"1")
+                    continue
                 keys = {11: ["ac_back"], 12: ["ac_home"], 13: ["alt", "tab"],
                         14: ["volumeup"], 15: ["volumedown"], 16: ["power"]}[count]
                 try:
@@ -640,6 +919,7 @@ def touch_session(peer):
                 if slot >= 10 or slot in frame or x > 32767 or y > 32767:
                     raise ValueError("Invalid touchscreen contact")
                 frame[slot] = (x, y)
+            input_stats["touch"] += 1
             events = touch_events(previous, frame)
             if not touch_available and count:
                 peer.sendall(b"0")
@@ -660,7 +940,7 @@ def touch_session(peer):
             if previous:
                 with qmp_lock:
                     send_touch(touch_events(previous, {}))
-            if mouse_mask:
+            if mouse_mask and not android_mouse:
                 with qmp_lock:
                     execute("input-send-event", {"events": mouse_events(mouse_x, mouse_y, 0, mouse_mask)})
         except (RuntimeError, OSError, EOFError):
@@ -701,9 +981,14 @@ def serve(peer):
                 respond(peer, "OK")
                 peer.sendall((b"A" if boot == "arm64" else b"X") + (b"1" if network == "on" else b"0"))
                 return
+            if command == b"D":
+                respond(peer, "OK")
+                state = bridge.state if bridge else ("Native VirtIO input" if touch_available else "USB input")
+                respond(peer, f"{state}; " + ", ".join(f"{k}={v}" for k,v in input_stats.items()))
+                return
             if command == b"E":
                 respond(peer, "OK")
-                description = (f"{accelerator} · {cores} vCPU · {width}×{height} requested"
+                description = (f"{accelerator} · {cores} vCPU · {width}×{height} requested" + (f" · {tb_cache} MiB TB cache" if accelerator == "TCG" else "")
                                if boot == "arm64" else "TCG · 2 vCPU")
                 respond(peer, description)
                 return
@@ -752,6 +1037,8 @@ def launch():
         execute("qmp_capabilities")
         qmp.settimeout(4)
         print("QEMU monitor ready", file=log)
+        if bridge and bridge.supported:
+            bridge.start()
     except Exception as error:
         print("Launch failed:", repr(error), file=log)
         if guest is not None and guest.poll() is not None:
@@ -788,5 +1075,7 @@ finally:
     if guest is not None and guest.poll() is None:
         guest.terminate()
         guest.wait()
+    if bridge:
+        bridge.close()
     if named_display:
         display.unlink(missing_ok=True)

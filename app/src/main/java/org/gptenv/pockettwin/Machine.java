@@ -46,7 +46,7 @@ final class Machine {
         }
     }
 
-    void start(Context c,String boot,int ram,boolean online,String profile,boolean autoAccel) throws IOException {
+    void start(Context c,String boot,int ram,boolean online,String profile,boolean autoAccel,String inputMode) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (InputStream script = c.getAssets().open("vm.py")) {
             byte[] buf = new byte[4096];
@@ -56,7 +56,7 @@ final class Machine {
         StringBuilder token = new StringBuilder();
         for (byte b : key) token.append(String.format(java.util.Locale.US,"%02x",b & 255));
         String[] arguments = {"-c",bytes.toString("UTF-8"),Integer.toString(port),
-                boot,Integer.toString(ram),online ? "on" : "off",profile,autoAccel?"auto":"tcg"};
+                boot,Integer.toString(ram),online ? "on" : "off",profile,autoAccel?"auto":"tcg",inputMode};
         Intent request = new Intent(CALL).setClassName("com.termux","com.termux.app.RunCommandService")
                 .putExtra(CALL+"_PATH","/data/data/com.termux/files/usr/bin/python")
                 .putExtra(CALL+"_ARGUMENTS",arguments)
@@ -82,9 +82,11 @@ final class Machine {
         }
     }
 
-    String performanceInfo() throws IOException {
+    String inputInfo() throws IOException { return info('D'); }
+    String performanceInfo() throws IOException { return info('E'); }
+    private String info(char command) throws IOException {
         try(Socket socket=new Socket()) {
-            attach(socket,'E');
+            attach(socket,command);
             ByteArrayOutputStream bytes=new ByteArrayOutputStream();
             InputStream in=socket.getInputStream();
             for(int ch;(ch=in.read())!=-1 && ch!=10;) {

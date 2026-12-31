@@ -29,6 +29,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-efi-aarch64 qemu-utils seabios ipxe-qemu libvulkan-dev mesa-vulkan-drivers
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"
+      - run: python3 tools/ci/android-input.py
       - run: python3 tools/ci/console.py
       - name: Check Vulkan presentation and read back center and corner pixels
         run: |

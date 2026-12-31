@@ -44,7 +44,7 @@ This experimental target uses the QEMU `virt` board, four virtual ARM CPUs, 720 
 
    ```sh
    pkg update
-   pkg install python qemu-system-aarch64-headless qemu-common qemu-utils
+   pkg install python qemu-system-aarch64-headless qemu-common qemu-utils android-tools
    mkdir -p ~/.pocket-twin ~/.termux
    termux-setup-storage
    ```
@@ -87,9 +87,15 @@ Shut down the previous VM before starting it with the updated APK: closing the v
 
 The authenticated input connection sends contact snapshots, tablet events, navigation and bounded keyboard batches to QEMU via QMP. Disconnecting releases pressed keys, mouse buttons and active contacts. A monitor acknowledgment alone is not proof that Android handled an event; the CI guest test reads real Linux evdev events to verify delivery to the intended virtual device. No raw Galaxy input devices are exposed.
 
+### Android-specific input (recommended for LineageOS)
+
+Install `android-tools` in Termux and completely stop the old guest. Choose **Android controls / USB fallback** in the ARM64 input selector. The runtime uses the image's ADB-over-Ethernet endpoint through a private filesystem Unix socket and a separate local ADB server. No TCP ADB port is published, including in offline mode. Android's normal ADB authorization is unchanged; if the guest prompts for authorization, accept it inside Android. If the guest doesn't start ADB or QEMU lacks Unix forwarding, the runtime stays on the upstream-style USB tablet, keyboard and mouse. Native VirtIO multitouch is still selectable for experimentation.
+
+The Android route injects completed single-finger taps, swipes, long presses, mouse clicks, navigation buttons and keyboard combinations through the guest's Android input service. Single-finger gestures are sent on release; live multi-touch is not supported by this route. **Guest controls → Input diagnostics** displays host presses, runtime button transitions and completed/failed ADB commands so it is possible to distinguish a host routing issue from a guest-side issue. ADB authorization and actual app behavior depend on the guest image; Linux evdev testing alone does not establish that Android responds.
+
 ### Performance on an ARM64 phone
 
-The next-boot ARM64 performance selector offers Fast (640×1136 requested, 4 vCPUs), Balanced (720×1280, 4), Parallel (720×1280, up to 6), and Battery (640×1136, 2). CPU counts are capped by the host affinity mask. Fast's requested resolution has about 21% fewer pixels than Balanced; the guest can choose its own resolution, and the actual speedup depends on the workload. Switch back to Balanced if the Android layout is too small or the guest chooses an unsuitable resolution.
+The next-boot ARM64 performance selector offers Fast (640×1136 requested, 4 vCPUs), Balanced (720×1280, 4), Parallel (720×1280, up to 6), Battery (640×1136, 2), and Ultra (480×854, 4). CPU counts are capped by the host affinity mask. Fast's requested resolution has about 21% fewer pixels than Balanced; the guest can choose its own resolution, and the actual speedup depends on the workload. Ultra requests 480×854 (~56% fewer pixels than 720×1280), and after the private ADB bridge is ready changes the Android logical resolution and density and disables system animations. The user's previous overrides and animation settings are saved inside the private ARM64 folder and restored by selecting another profile with Android controls enabled. It does not require reimporting the guest. The TCG translation cache increases to 512 or 1024 MiB where available host RAM permits.
 
 With the hardware virtualization checkbox enabled, Pocket Twin attempts a no-disk KVM startup probe only when Termux can access /dev/kvm. If the probe fails, or KVM is disabled, it uses multithreaded TCG. Most stock unrooted Android phones do not grant ordinary Termux apps KVM access, and the QEMU binary must also support it. Tap the viewer status to see the chosen accelerator, vCPU count and requested resolution. No rooting, bootloader changes or security bypasses are attempted.
 
