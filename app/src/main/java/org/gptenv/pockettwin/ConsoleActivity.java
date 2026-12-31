@@ -495,7 +495,7 @@ public final class ConsoleActivity extends Page {
                             // firmware's blank screen in place after handoff.
                             session.refresh();
                             progress.setVisibility(View.GONE);
-                            checkBootFrame(target, session, 2);
+                            checkBootFrame(target, session, android.os.SystemClock.elapsedRealtime());
                             return;
                         }
                         if(changed)hideProgress=false;
@@ -515,18 +515,24 @@ public final class ConsoleActivity extends Page {
         },"Guest network status").start();
     }
 
-    private void checkBootFrame(Rfb.Screen target, Rfb connection, int attempts) {
-        progress.postDelayed(() -> {
-            if (watching!=target || session!=connection || !screenLooksBlank()) return;
-            connection.refresh();
-            if (attempts>1) {
-                checkBootFrame(target,connection,attempts-1);
-                return;
-            }
-            blankAfterBoot=true;
-            progress.setText("Android booted with a dark screen. Try the guest Power key to wake it.");
-            progress.setVisibility(View.VISIBLE);
-        },5000);
+    // The pinned image can report boot complete more than a minute
+    // before the lock screen is painted. Do not suggest Power immediately.
+    private void checkBootFrame(Rfb.Screen target, Rfb connection, long since) {
+        if (watching!=target || session!=connection || !screenLooksBlank()) return;
+        blankAfterBoot=true;
+        long seconds=(android.os.SystemClock.elapsedRealtime()-since)/1000;
+        if (seconds>=120) {
+            progress.setText("Android booted. If the display is asleep, try the guest Power key once.");
+        } else {
+            progress.setText("Android started · waiting for the first visible frame ("+seconds+" s)");
+            progress.postDelayed(() -> {
+                if (blankAfterBoot && watching==target && session==connection) {
+                    connection.refresh();
+                    checkBootFrame(target,connection,since);
+                }
+            },15000);
+        }
+        progress.setVisibility(View.VISIBLE);
     }
 
     private boolean screenLooksBlank() {
