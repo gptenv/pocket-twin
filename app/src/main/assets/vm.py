@@ -272,7 +272,8 @@ def arm_args():
         shutil.copyfile(template, temp)
         temp.replace(variables)
     identity = uuid.UUID((folder / "machine.uuid").read_text().strip())
-    net = "user,model=virtio-net-pci,mac=52:54:00:" + identity.bytes[-3:].hex(":")
+    net = "user,id=ptnet"
+    nic = "virtio-net-pci,netdev=ptnet,romfile=,mac=52:54:00:" + identity.bytes[-3:].hex(":")
     engine = arm_acceleration(binary)
     if input_mode == "android":
         bridge = AndroidInput(binary, folder)
@@ -291,7 +292,7 @@ def arm_args():
             "-device", f"virtio-gpu-pci,id=pt-screen,xres={width},yres={height}", "-device", "virtio-rng-pci",
             "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet",
             *([] if input_mode == "native" else ["-device", "usb-mouse"]),
-            "-nic", net if network == "on" or (bridge and bridge.supported) else "none"]
+            *(["-netdev", net, "-device", nic] if network == "on" or (bridge and bridge.supported) else ["-nic", "none"])]
 
 
 def x86_args():
@@ -610,7 +611,9 @@ class AndroidInput:
         try:
             test = subprocess.run([binary, "-machine", "virt", "-cpu", "cortex-a57",
                 "-m", "128", "-nodefaults", "-display", "none", "-serial", "none",
-                "-nic", "user,model=virtio-net-pci,restrict=on,hostfwd=unix:" + self.forward_path + "-:5555",
+                "-netdev", "user,id=ptprobe,restrict=on,hostfwd=unix:" + self.forward_path + "-:5555",
+                "-device", "virtio-net-pci,netdev=ptprobe,romfile=",
+
                 "-monitor", "stdio", "-S"], input=b"quit\n", capture_output=True, timeout=8)
             self.supported = test.returncode == 0
             if not self.supported:
@@ -619,7 +622,7 @@ class AndroidInput:
             pass
         self.endpoint.unlink(missing_ok=True)
         if not self.supported:
-            self.state = "QEMU lacks private Unix ADB forwarding; using USB"
+            self.state = "Private ADB forwarding probe failed; using USB"
         print("Android input:", self.state, file=log)
         if self.supported:
             print("Private Unix ADB forwarding supported", file=log)
