@@ -34,10 +34,11 @@ jobs:
           export PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/emulator:${PATH}"
           yes | sdkmanager --licenses || true
           sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
-          echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64"
+          timeout 120 bash -c 'yes no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64"'
+          test -d "$HOME/.android/avd/pt.avd" || { echo "AVD pt not created"; exit 1; }
           emulator -avd pt -no-window -no-audio -gpu swiftshader_indirect -no-snapshot -no-boot-anim -no-metrics > "$RUNNER_TEMP/avd.log" 2>&1 &
           timeout 300 adb wait-for-device
-          timeout 600 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 5; done'
+          timeout 600 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d \"\\r\")" = 1 ]; do sleep 5; done'
           adb shell mkdir -p /data/local/tmp/pt
           adb push "$RUNNER_TEMP/lib/." /data/local/tmp/pt/
           adb push "$RUNNER_TEMP/assets/." /data/local/tmp/pt/
