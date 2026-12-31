@@ -111,7 +111,8 @@ final class Machine {
                 case 'C': return "Preparing Android apps. The screen can stay dark for several minutes.";
                 case 'U': return "Loading Android interface resources";
                 case 'R': return "Android is restarting its app process";
-                default: return "";
+                case 'D': case '-': return "";
+                default: throw new IOException("Unknown guest boot stage");
             }
         }
     }

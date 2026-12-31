@@ -28,7 +28,7 @@ public final class MachineActivity extends Page {
         page("PERSONAL  /  QEMU","Virtual machine");
         LinearLayout vm = card("Boot options");
         note(vm,"Choose one guest at a time. Each has its own storage. Shut down before switching. Software emulation can be slow and hot.");
-        action(vm,"Start ARM64 with display recovery",false,() -> boot("arm64",true));
+        action(vm,"Start ARM64 with display recovery",false,this::recover);
         note(vm,"For a black screen, first shut down the running guest. Recovery uses the same disks, Canvas, 720×1280, 3 GiB, software CPU, native input and no networking for one launch.");
         note(vm,"Guest memory");
         ram = new Spinner(this);
@@ -118,6 +118,27 @@ public final class MachineActivity extends Page {
             confirm("Permission needed for QEMU","Install Termux first, then check Pocket Twin’s permissions in App info.",
                     "App info",() -> open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                             Uri.parse("package:"+getPackageName()))));
+    }
+    private boolean checkingRecovery;
+    private void recover() {
+        if (checkingRecovery) return;
+        checkingRecovery=true;
+        new Thread(() -> {
+            boolean free=false;
+            try { engine.status(); }
+            catch (java.net.ConnectException refused) { free=true; }
+            catch (IOException ignored) { /* A busy or starting runtime can reject status. */ }
+            final boolean start=free;
+            runOnUiThread(() -> {
+                checkingRecovery=false;
+                if (isFinishing() || isDestroyed() || !hasWindowFocus()) return;
+                if (start) boot("arm64",true);
+                else confirm("Check the running guest",
+                        "Recovery needs a cold start. Reconnect with Canvas to check the current guest and shut it down. Leave only closes the viewer.",
+                        "Reconnect with Canvas",() -> open(new Intent(this,ConsoleActivity.class)
+                                .putExtra("recovery",true)));
+            });
+        },"Check guest before recovery").start();
     }
     private void boot(String mode) { boot(mode,false); }
     private void boot(String mode,boolean recovery) {

@@ -44,7 +44,7 @@ public final class ConsoleActivity extends Page {
     private Button status;
     private Button reconnect;
     private boolean starting, recovery;
-    private volatile boolean hideProgress;
+    private boolean hideProgress, blankAfterBoot;
     private long lastFrameTime;
     private String bootLabel = "";
     private TouchChannel touch;
@@ -294,6 +294,7 @@ public final class ConsoleActivity extends Page {
         closeLink();
         if (session != null) session.close();
         hideProgress = false;
+        blankAfterBoot = false;
         bootLabel = "";
         lastFrameTime = 0;
         boolean importing = starting && getIntent().getBooleanExtra("import",false);
@@ -358,6 +359,10 @@ public final class ConsoleActivity extends Page {
                     }
                     lastFrameTime=android.os.SystemClock.elapsedRealtime();
                     display.setBitmap(latest);
+                    if (blankAfterBoot && !screenLooksBlank()) {
+                        blankAfterBoot=false;
+                        progress.setVisibility(View.GONE);
+                    }
                     if (gpu != null) gpu.frame(latest);
                     banner.setVisibility(View.GONE);
                     display.postInvalidateOnAnimation();
@@ -490,6 +495,7 @@ public final class ConsoleActivity extends Page {
                             // firmware's blank screen in place after handoff.
                             session.refresh();
                             progress.setVisibility(View.GONE);
+                            checkBootFrame(target, session, 2);
                             return;
                         }
                         if(changed)hideProgress=false;
@@ -507,6 +513,20 @@ public final class ConsoleActivity extends Page {
                 Thread.currentThread().interrupt();
             } catch (java.io.IOException ignored) { /* Compatible with older runtimes. */ }
         },"Guest network status").start();
+    }
+
+    private void checkBootFrame(Rfb.Screen target, Rfb connection, int attempts) {
+        progress.postDelayed(() -> {
+            if (watching!=target || session!=connection || !screenLooksBlank()) return;
+            connection.refresh();
+            if (attempts>1) {
+                checkBootFrame(target,connection,attempts-1);
+                return;
+            }
+            blankAfterBoot=true;
+            progress.setText("Android booted with a dark screen. Try the guest Power key to wake it.");
+            progress.setVisibility(View.VISIBLE);
+        },5000);
     }
 
     private boolean screenLooksBlank() {
