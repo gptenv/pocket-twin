@@ -108,9 +108,15 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          sudo chmod a+rw /dev/kvm
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          sudo chmod a+rw /dev/kvm || true
+          yes | sdkmanager --licenses || true
           sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
-          echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64" --device "pixel_6" || echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64"
+          emulator -list-avds
+          test -f "$ANDROID_AVD_HOME/pt.ini" || { echo "AVD pt.ini missing"; ls -la "$ANDROID_AVD_HOME"; exit 1; }
           emulator -accel-check
           emulator -avd pt -no-window -no-audio -gpu swiftshader -no-snapshot -no-boot-anim -memory 2048 -cores 2 -no-metrics > "$RUNNER_TEMP/avd.log" 2>&1 &
           avd_pid=$!
