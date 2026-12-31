@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix="pt-") as temp:
     env = {**os.environ, "HOME": temp, "ADB_SERVER_SOCKET": "localfilesystem:" + str(private / "adb-server.sock")}
     target = "localfilesystem:" + str(private / "adbguest.sock")
     runtime = subprocess.Popen([sys.executable, "-c", script, str(port), "arm64",
-        "3072", "off", "ultra", "auto", "android"], env=env, stdin=subprocess.PIPE, start_new_session=True)
+        "3072", "on", "ultra", "auto", "android"], env=env, stdin=subprocess.PIPE, start_new_session=True)
     runtime.stdin.write(key.hex().encode())
     runtime.stdin.close()
     def attach(command):

@@ -366,6 +366,12 @@ def watch_boot(channel):
                 phase = b"R"
             elif b"sys.boot_completed=1" in line and b"processing action" in line:
                 phase = b"D"
+                # Try to ensure ADB TCP is listening. The serial console may accept input.
+                try:
+                    channel.sendall(b"setprop service.adb.tcp.port 5555\nstop adbd\nstart adbd\n")
+                    print("Sent ADB TCP enable commands over serial", file=log)
+                except OSError:
+                    pass
             if phase != old:
                 print("ARM64 boot +%ds: %s" % (time.monotonic() - boot_origin, PHASE_LABELS[phase]), file=log)
 
@@ -696,11 +702,11 @@ class AndroidInput:
                 print("ADB offline detail:", detail[:200], file=log)
                 if offline_since is None:
                     offline_since = time.monotonic()
-                elif time.monotonic() - offline_since >= 30 and phase == b"D":
+                elif time.monotonic() - offline_since >= 10 and phase == b"D":
                     print("Restarting private ADB server after prolonged offline", file=log)
                     self.call("kill-server", guest=False)
                     offline_since = None
-                elif time.monotonic() - offline_since >= 20:
+                elif time.monotonic() - offline_since >= 5:
                     self.call("disconnect", self.target, guest=False)
                     offline_since = None
             else:
