@@ -670,15 +670,23 @@ class AndroidInput:
         configured = False
         while not self.closed.is_set():
             if not self.online:
+                # Ensure the isolated ADB server is running before connecting.
+                self.call("start-server", guest=False)
                 result = self.call("connect", self.target, guest=False)
-                answer = (result.stdout + result.stderr).lower() if result else ""
-                self.state = "Waiting for guest ADB" if phase == b"D" else "ADB waiting for Android to boot"
-                if "auth" in answer:
+                answer = (result.stdout + result.stderr) if result else "no result"
+                print("ADB connect:", answer.strip()[:500], file=log)
+                short = answer.strip().replace("\n", " ")[:120]
+                self.state = ("Waiting for guest ADB: " + short) if phase == b"D" else ("ADB waiting for Android to boot: " + short)
+                if "auth" in answer.lower():
                     self.state = "ADB authorization needed inside Android"
             result = self.call("get-state")
-            if result and "unauthorized" in (result.stdout + result.stderr).lower():
+            state_out = (result.stdout + result.stderr) if result else "no result"
+            print("ADB get-state:", state_out.strip()[:200], "rc=", result.returncode if result else None, file=log)
+            if result and "unauthorized" in state_out.lower():
                 self.state = "ADB authorization needed inside Android"
             is_device = bool(result and result.returncode == 0 and result.stdout.strip() == "device")
+            if not self.endpoint.exists():
+                print("ADB endpoint missing:", self.endpoint, file=log)
             if is_device and not configured:
                 self.state = "ADB connected, waiting for Android services"
                 # wm size also proves the framework is alive, not just adbd.
