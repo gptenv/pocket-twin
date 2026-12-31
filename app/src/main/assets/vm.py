@@ -720,7 +720,7 @@ class AndroidInput:
                     offline_since = None
                 elif time.monotonic() - offline_since >= 10:
                     self.call("disconnect", self.target, guest=False)
-                    offline_since = None
+                    # Keep the timer so prolonged sticky offline can escalate to a server restart.
             else:
                 offline_since = None
             if "unauthorized" in detail:

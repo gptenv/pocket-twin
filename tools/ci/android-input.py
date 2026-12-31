@@ -86,6 +86,8 @@ class Clock:
         if self.now >= 8:
             namespace["phase"] = b"D"
         return self.is_set()
+    def sleep(self, delay):
+        self.now += delay
 
 for error in ("device offline", "device unauthorized"):
     clock = Clock()
@@ -103,7 +105,7 @@ for error in ("device offline", "device unauthorized"):
     bridge.online = False
     bridge.connect()
     if error == "device offline":
-        assert reconnects == [29], reconnects
+        assert reconnects == [20, 39], reconnects
     else:
         assert not reconnects and "authorization needed" in bridge.state
 print("Deferred Android input startup, offline retry and authorization handling passed.")
