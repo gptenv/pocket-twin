@@ -667,7 +667,15 @@ class AndroidInput:
             t.start()
 
     def connect(self):
+        # The local forwarding socket accepts connections even while the
+        # guest is in UEFI. ADB can retain that offline transport indefinitely.
+        self.state = "ADB waiting for Android to boot"
+        deadline = time.monotonic() + 180
+        while phase != b"D" and time.monotonic() < deadline:
+            if self.closed.wait(2):
+                return
         configured = False
+        offline_since = None
         while not self.closed.is_set():
             if not self.online:
                 # Ensure the isolated ADB server is running before connecting.
@@ -681,8 +689,23 @@ class AndroidInput:
                     self.state = "ADB authorization needed inside Android"
             result = self.call("get-state")
             state_out = (result.stdout + result.stderr) if result else "no result"
+            detail = state_out.lower()
             print("ADB get-state:", state_out.strip()[:200], "rc=", result.returncode if result else None, file=log)
-            if result and "unauthorized" in state_out.lower():
+            if "offline" in detail:
+                self.state = "Guest ADB offline, waiting for Android"
+                print("ADB offline detail:", detail[:200], file=log)
+                if offline_since is None:
+                    offline_since = time.monotonic()
+                elif time.monotonic() - offline_since >= 30 and phase == b"D":
+                    print("Restarting private ADB server after prolonged offline", file=log)
+                    self.call("kill-server", guest=False)
+                    offline_since = None
+                elif time.monotonic() - offline_since >= 20:
+                    self.call("disconnect", self.target, guest=False)
+                    offline_since = None
+            else:
+                offline_since = None
+            if "unauthorized" in detail:
                 self.state = "ADB authorization needed inside Android"
             is_device = bool(result and result.returncode == 0 and result.stdout.strip() == "device")
             if not self.endpoint.exists():
