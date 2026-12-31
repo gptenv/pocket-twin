@@ -53,11 +53,18 @@ with tempfile.TemporaryDirectory(prefix="pt-") as temp:
     def diag():
         with attach(b"D") as sock:
             status = line(sock)
-            return line(sock) if status == "OK" else status
+            detail = line(sock) if status == "OK" else status
+        try:
+            with attach(b"B") as sock:
+                boot = line(sock)
+                phase = read(sock, 1).decode() if boot == "OK" else boot
+            return f"{detail} [phase={phase}]"
+        except (OSError, EOFError):
+            return detail
     def adb(*args, timeout=60):
         return subprocess.check_output(["adb", "-s", target, *args], env=env, text=True, timeout=timeout)
     try:
-        deadline = time.monotonic() + 1200
+        deadline = time.monotonic() + 1800
         while time.monotonic() < deadline and runtime.poll() is None:
             try:
                 status = diag()
