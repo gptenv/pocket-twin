@@ -8,7 +8,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -35,11 +35,11 @@ jobs:
           yes | sdkmanager --licenses || true
           sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
           # Non-interactive AVD creation: answer default "no" to custom hardware profile prompt and select a predefined device
-          timeout 120 bash -c 'echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64" --device "pixel"'
+          timeout 180 bash -c 'echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64" --device "pixel"'
           test -d "$HOME/.android/avd/pt.avd" || { echo "AVD pt not created"; exit 1; }
-          emulator -avd pt -no-window -no-audio -gpu swiftshader_indirect -no-snapshot -no-boot-anim -no-metrics > "$RUNNER_TEMP/avd.log" 2>&1 &
-          timeout 300 adb wait-for-device
-          timeout 600 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d \"\\r\")" = 1 ]; do sleep 5; done'
+          emulator -avd pt -no-window -no-audio -gpu swiftshader_indirect -no-snapshot -no-boot-anim -no-metrics -accel auto > "$RUNNER_TEMP/avd.log" 2>&1 &
+          timeout 360 adb wait-for-device || { echo "wait-for-device timed out"; cat "$RUNNER_TEMP/avd.log"; exit 1; }
+          timeout 900 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d \"\\r\")" = 1 ]; do sleep 5; done' || { echo "boot_completed timed out"; cat "$RUNNER_TEMP/avd.log"; adb devices; exit 1; }
           adb shell mkdir -p /data/local/tmp/pt
           adb push "$RUNNER_TEMP/lib/." /data/local/tmp/pt/
           adb push "$RUNNER_TEMP/assets/." /data/local/tmp/pt/
