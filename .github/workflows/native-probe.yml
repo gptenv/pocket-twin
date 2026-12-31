@@ -31,6 +31,7 @@ jobs:
         run: |
           set -eux
           sudo chmod a+rw /dev/kvm
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
           sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
           echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64"
           emulator -avd pt -no-window -no-audio -gpu swiftshader_indirect -no-snapshot -no-boot-anim > "$RUNNER_TEMP/avd.log" 2>&1 &
@@ -39,6 +40,6 @@ jobs:
           adb shell mkdir -p /data/local/tmp/pt
           adb push "$RUNNER_TEMP/lib/." /data/local/tmp/pt/
           adb push "$RUNNER_TEMP/assets/." /data/local/tmp/pt/
-          adb shell 'cd /data/local/tmp/pt; chmod 755 *.so; export LD_LIBRARY_PATH=$PWD HOME=$PWD TMPDIR=$PWD; ./libpt_qemu_system_aarch64.so --version; ./libpt_qemu_img.so --version; ./libpt_qemu_system_aarch64.so -machine virt,gic-version=3 -cpu cortex-a76 -accel tcg,thread=multi -m 128 -smp 2 -nodefaults -display none -serial none -monitor stdio -S <<EOF
+          adb shell 'set -e; cd /data/local/tmp/pt; chmod 755 *.so; export LD_LIBRARY_PATH=$PWD HOME=$PWD TMPDIR=$PWD; ./libpt_qemu_system_aarch64.so --version; ./libpt_qemu_img.so --version; ./libpt_qemu_system_aarch64.so -machine virt,gic-version=3 -cpu cortex-a76 -accel tcg,thread=multi -m 128 -smp 2 -nodefaults -display none -serial none -monitor stdio -S <<EOF
           quit
           EOF'
