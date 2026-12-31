@@ -40,6 +40,7 @@ with tempfile.TemporaryDirectory() as temp:
         script=r'''
 TERMUX_ARCH=aarch64
 TERMUX_PKG_BUILDER_DIR="$1"
+TERMUX_SCRIPTDIR="$2"
 TERMUX_PREFIX=/data/data/com.termux/files/usr
 TERMUX_APP_PACKAGE=com.termux
 TERMUX_PKG_API_LEVEL=24
@@ -49,9 +50,9 @@ TERMUX_PKG_SRCURL=()
 TERMUX_PKG_SHA256=()
 TERMUX_PKG_LICENSE=""
 source "$1/build.sh" >/dev/null
-printf '%s\0' "$TERMUX_PKG_VERSION" "$TERMUX_PKG_REVISION" "$TERMUX_PKG_LICENSE" "${#TERMUX_PKG_SRCURL[@]}" "${TERMUX_PKG_SRCURL[@]}" "${TERMUX_PKG_SHA256[@]}"
+printf '%s\0' "${TERMUX_PKG_VERSION[0]}" "$TERMUX_PKG_REVISION" "$TERMUX_PKG_LICENSE" "${#TERMUX_PKG_SRCURL[@]}" "${TERMUX_PKG_SRCURL[@]}" "${TERMUX_PKG_SHA256[@]}"
 '''
-        raw=subprocess.check_output(["bash","-c",script,"source-metadata",str(recipe.parent)],cwd=recipe.parent)
+        raw=subprocess.check_output(["bash","-c",script,"source-metadata",str(recipe.parent),str(tree)],cwd=recipe.parent)
         info=raw.decode().split("\0")[:-1]
         version,revision,license,count=info[:4]
         count=int(count);urls=info[4:4+count];checks=info[4+count:]
