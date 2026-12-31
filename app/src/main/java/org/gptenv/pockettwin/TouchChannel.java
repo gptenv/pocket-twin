@@ -11,7 +11,8 @@ final class TouchChannel implements AutoCloseable {
     private final Socket socket = new Socket();
     private final InputQueue queue = new InputQueue("Guest touch input");
     private final Listener listener;
-    private volatile boolean closed, available, connected;
+    private volatile boolean closed, available, connected, androidBridge;
+    private int screenWidth, screenHeight;
     private DataInputStream in;
     private DataOutputStream out;
     private int previousMask;
@@ -26,15 +27,28 @@ final class TouchChannel implements AutoCloseable {
                 socket.setSoTimeout(12000);
                 in = new DataInputStream(socket.getInputStream());
                 out = new DataOutputStream(socket.getOutputStream());
-                available = in.readUnsignedByte()== '1';
+                int capability=in.readUnsignedByte();
+                available=capability=='1'; androidBridge=capability=='2';
                 connected = true;
-                if (!closed) listener.state(available,available?"":"Guest has no virtual touchscreen. Using mouse.");
+                if (!closed) listener.state(available,available || androidBridge?"":"Guest has no virtual touchscreen. Using mouse.");
             } catch (IOException ex) {
                 fail("Updated input runtime unavailable. Shut down the guest and restart it to activate the new input devices.");
             }
         });
     }
     boolean available() { return available && !closed; }
+    boolean androidBridge() { return androidBridge && connected(); }
+    void dimensions(int w,int h) {
+        if (!androidBridge() || w<=0 || h<=0 || w>8192 || h>8192 || (w==screenWidth && h==screenHeight)) return;
+        screenWidth=w; screenHeight=h;
+        queue.offer(0,()->{
+            try {
+                if(closed)return;
+                out.writeByte(20); out.writeShort(w); out.writeShort(h);
+                if(in.readUnsignedByte()!='1')fail("Guest dimensions rejected.");
+            } catch(IOException ex){fail("Guest controls disconnected.");}
+        });
+    }
     boolean connected() { return connected && !closed; }
 
     boolean keys(byte[] events,boolean compatibility) {

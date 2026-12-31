@@ -47,6 +47,8 @@ public final class ConsoleActivity extends Page {
     private TouchChannel touch;
     private boolean mouseMode, immersive, compatibilityKeyboard;
     private String machineLabel="Connecting…", performanceLabel="";
+    private boolean routedGesture;
+    private long hostPresses;
     private int frameRate;
     private LiveKeyboard composer;
     private LinearLayout keyboardRow, navigationBar;
@@ -365,7 +367,7 @@ public final class ConsoleActivity extends Page {
     private boolean imeWasVisible;
 
     private void updateInputLabel() {
-        String mode=!mouseMode && touch!=null && touch.available()?"Touch":"Mouse";
+        String mode=touch!=null && touch.androidBridge()?"Android/USB":!mouseMode && touch!=null && touch.available()?"Touch":"Mouse";
         String architecture=machineLabel.split(" · ",2)[0];
         status.setText(architecture+" · "+mode);
         status.setContentDescription(machineLabel+" · "+mode+" · "+performanceLabel+". Network and performance");
@@ -378,6 +380,7 @@ public final class ConsoleActivity extends Page {
         touch=new TouchChannel(new Machine(this),(available,reason)->runOnUiThread(()->{
             if (current!=target || session==null) return;
             if (!available && !reason.isEmpty()) toast(reason);
+            if(display.bitmap!=null) touch.dimensions(display.bitmap.getWidth(),display.bitmap.getHeight());
             updateInputLabel();
             display.releaseInput();
         }));
@@ -560,14 +563,14 @@ public final class ConsoleActivity extends Page {
         String[] items={input,full,"Paste text","Guest keyboard and keys","Phone / SMS","Network and SIM",
                 "Display renderer","Reconnect display","Leave viewer",
                 compatibilityKeyboard?"Use VirtIO keyboard":"Use compatibility keyboard (USB/PS2)",
-                "Viewer frame limit: "+frameRate+" FPS (tap to switch)"};
+                "Viewer frame limit: "+frameRate+" FPS (tap to switch)","Input diagnostics"};
         new AlertDialog.Builder(this).setTitle("Guest controls").setItems(items,(d,i)->{
             switch(i) {
                 case 0:
                     display.releaseInput();
                     mouseMode=!mouseMode;
                     getSharedPreferences("viewer",MODE_PRIVATE).edit().putBoolean("mouse",mouseMode).apply();
-                    if (!mouseMode && (touch==null || !touch.available())) connectTouch();
+                    if (!mouseMode && (touch==null || !touch.connected())) connectTouch();
                     updateInputLabel();
                     toast(mouseMode?"Mouse mode":"Multitouch when supported"); break;
                 case 1:
@@ -587,6 +590,7 @@ public final class ConsoleActivity extends Page {
                     getSharedPreferences("viewer",MODE_PRIVATE).edit().putBoolean("usbKeyboard",compatibilityKeyboard).apply();
                     if(touch==null || !touch.connected()) connectTouch();
                     toast(compatibilityKeyboard?"Compatibility keyboard selected":"VirtIO keyboard selected"); break;
+                case 11: inputDiagnostics(); break;
                 case 10:
                     frameRate=frameRate==30?60:30;
                     getSharedPreferences("viewer",MODE_PRIVATE).edit().putInt("fps",frameRate).apply();
@@ -700,6 +704,44 @@ public final class ConsoleActivity extends Page {
             default: return 0;
         }
     }
+    private void inputDiagnostics() {
+        final long presses=hostPresses;
+        new Thread(()->{
+            String info;
+            try {info=new Machine(this).inputInfo();}
+            catch(java.io.IOException ex){info="Runtime unavailable or older build. Restart the guest.";}
+            final String details=info;
+            runOnUiThread(()->new AlertDialog.Builder(this).setTitle("Input diagnostics")
+                    .setMessage("Host presses: "+presses+"\n"+details+
+                    "\n\nTap inside the guest, then reopen this dialog. Mouse counts button transitions; adb_ok counts completed Android input commands.")
+                    .setPositiveButton("OK",null).show());
+        },"Guest input diagnostics").start();
+    }
+
+    // Capture guest-bound gestures at the window, above either display
+    // renderer. Controls, system bars and the host keyboard keep normal input.
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if(display==null || banner==null || display.bitmap==null || session==null || banner.getVisibility()==View.VISIBLE) {
+            routedGesture=false;
+            return super.dispatchTouchEvent(event);
+        }
+        int action=event.getActionMasked();
+        int[] location=new int[2];
+        display.getLocationOnScreen(location);
+        float dx=event.getRawX()-event.getX()-location[0],dy=event.getRawY()-event.getY()-location[1];
+        if(action==MotionEvent.ACTION_DOWN) {
+            routedGesture=display.viewport().contains(event.getX()+dx,event.getY()+dy);
+            if(routedGesture)hostPresses++;
+        }
+        if(!routedGesture)return super.dispatchTouchEvent(event);
+        MotionEvent copy=MotionEvent.obtain(event);
+        copy.offsetLocation(dx,dy);
+        try {display.onTouchEvent(copy);}
+        finally {copy.recycle();}
+        if(action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL)routedGesture=false;
+        return true;
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (session==null || display.bitmap==null) return super.dispatchKeyEvent(event);
         int sym=physicalSymbol(event);
@@ -753,6 +795,7 @@ public final class ConsoleActivity extends Page {
             if (bitmap!=null && (next==null || next.getWidth()!=bitmap.getWidth() || next.getHeight()!=bitmap.getHeight()))
                 releaseInput();
             bitmap=next;
+            if(next!=null && touch!=null)touch.dimensions(next.getWidth(),next.getHeight());
         }
         @Override protected void onSizeChanged(int w,int h,int oldW,int oldH) {
             releaseInput();
@@ -834,6 +877,7 @@ public final class ConsoleActivity extends Page {
             int i=e.findPointerIndex(mouseId);if(i<0){releaseInput();return true;}
             if(type==MotionEvent.ACTION_DOWN || type==MotionEvent.ACTION_MOVE || type==MotionEvent.ACTION_UP){
                 int b=type==MotionEvent.ACTION_UP?0:realMouse(e)?mouseButtons(e):1;
+                if(type==MotionEvent.ACTION_DOWN && b==0)b=1;
                 mouse(v,e.getX(i),e.getY(i),b);
             }
             if(type==MotionEvent.ACTION_UP){releaseInput();performClick();}

@@ -16,7 +16,7 @@ import java.net.Socket;
 public final class MachineActivity extends Page {
     private static final String IMAGE = "https://github.com/jqssun/android-lineage-qemu/releases/download/"
             + "v2026.12.17/UTM-VM-lineage-24.0-20261217-jqssun-virtio_arm64only.zip";
-    private Spinner ram, performance;
+    private Spinner ram, performance, inputMode;
     private CheckBox hardware;
     private CheckBox network;
     private Machine engine;
@@ -38,7 +38,8 @@ public final class MachineActivity extends Page {
         performance = new Spinner(this);
         performance.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,
                 new String[]{"Fast • 640×1136, 4 vCPU","Balanced • 720×1280, 4 vCPU",
-                        "Parallel • 720×1280, up to 6 vCPU","Battery • 640×1136, 2 vCPU"}));
+                        "Parallel • 720×1280, up to 6 vCPU","Battery • 640×1136, 2 vCPU",
+                        "Ultra • 480×854, 4 vCPU, no animations"}));
         performance.setSelection(getSharedPreferences("machine",MODE_PRIVATE).getInt("performance",0));
         vm.addView(performance,new LinearLayout.LayoutParams(MATCH,dp(48)));
         hardware=new CheckBox(this);
@@ -47,6 +48,14 @@ public final class MachineActivity extends Page {
         hardware.setChecked(getSharedPreferences("machine",MODE_PRIVATE).getBoolean("hardware",true));
         vm.addView(hardware);
         note(vm,"KVM is probed before boot; if inaccessible, uses multithreaded TCG. Guest may choose a different display resolution. Parallel may increase heat.");
+        note(vm,"Ultra changes Android’s logical resolution and animation settings when the private Android connection is ready. Other profiles restore the saved settings.");
+        note(vm,"ARM64 input backend (next boot)");
+        inputMode=new Spinner(this);
+        inputMode.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Android controls / USB fallback","USB tablet + mouse","Native VirtIO multitouch (experimental)"}));
+        inputMode.setSelection(getSharedPreferences("machine",MODE_PRIVATE).getInt("inputMode",0));
+        vm.addView(inputMode,new LinearLayout.LayoutParams(MATCH,dp(48)));
+        note(vm,"Android controls uses a private ADB socket and needs android-tools in Termux. Tap and swipe on release; USB handles early boot. Approve guest ADB if prompted. No host accessibility permission.");
         network = new CheckBox(this);
         network.setText("Share internet on next boot");
         network.setTextColor(INK);
@@ -70,7 +79,7 @@ public final class MachineActivity extends Page {
         });
         LinearLayout arm = card("2   ARM64 Android");
         note(arm,"Experimental LineageOS VM from jqssun. It has no carrier radio. Google Play support is unverified. Install the runtime and allow Termux to read Downloads.");
-        commands(arm,"pkg install python qemu-system-aarch64-headless qemu-common qemu-utils\ntermux-setup-storage");
+        commands(arm,"pkg install python qemu-system-aarch64-headless qemu-common qemu-utils android-tools\ntermux-setup-storage");
         note(arm,"Upgrading an existing VM? Shut it down and install qemu-utils in Termux. The next start prepares the graphics change on a separate disk layer. Keep the entire arm64 folder together.");
         note(arm,"Tap Vulkan or Canvas in the viewer to change how the phone displays the VM. Both modes use the same guest graphics.");
         action(arm,"Get ARM64 ZIP  ·  1.12 GB",false,() -> open(new Intent(Intent.ACTION_VIEW,Uri.parse(IMAGE))));
@@ -116,11 +125,12 @@ public final class MachineActivity extends Page {
         }
         try {
             int choice=performance.getSelectedItemPosition();
-            String[] profiles={"fast","balanced","parallel","quiet"};
+            String[] profiles={"fast","balanced","parallel","quiet","ultra"};
+            String[] inputModes={"android","usb","native"};
             getSharedPreferences("machine",MODE_PRIVATE).edit().putInt("performance",choice)
-                    .putBoolean("hardware",hardware.isChecked()).apply();
+                    .putBoolean("hardware",hardware.isChecked()).putInt("inputMode",inputMode.getSelectedItemPosition()).apply();
             engine.start(this,mode,1024 * (ram.getSelectedItemPosition()+1),network.isChecked(),
-                    profiles[choice],hardware.isChecked());
+                    profiles[choice],hardware.isChecked(),inputModes[inputMode.getSelectedItemPosition()]);
             open(new Intent(this,ConsoleActivity.class).putExtra("starting",true)
                     .putExtra("import",mode.equals("arm64")));
         } catch (IOException | RuntimeException e) {
