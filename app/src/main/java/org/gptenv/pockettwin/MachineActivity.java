@@ -16,7 +16,8 @@ import java.net.Socket;
 public final class MachineActivity extends Page {
     private static final String IMAGE = "https://github.com/jqssun/android-lineage-qemu/releases/download/"
             + "v2026.12.17/UTM-VM-lineage-24.0-20261217-jqssun-virtio_arm64only.zip";
-    private Spinner ram;
+    private Spinner ram, performance;
+    private CheckBox hardware;
     private CheckBox network;
     private Machine engine;
 
@@ -33,6 +34,19 @@ public final class MachineActivity extends Page {
                 new String[]{"1 GiB","2 GiB","3 GiB","4 GiB"}));
         ram.setSelection(2);
         vm.addView(ram,new LinearLayout.LayoutParams(MATCH,dp(48)));
+        note(vm,"ARM64 speed profile (next boot)");
+        performance = new Spinner(this);
+        performance.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Fast • 640×1136, 4 vCPU","Balanced • 720×1280, 4 vCPU",
+                        "Parallel • 720×1280, up to 6 vCPU","Battery • 640×1136, 2 vCPU"}));
+        performance.setSelection(getSharedPreferences("machine",MODE_PRIVATE).getInt("performance",0));
+        vm.addView(performance,new LinearLayout.LayoutParams(MATCH,dp(48)));
+        hardware=new CheckBox(this);
+        hardware.setText("Use hardware CPU virtualization if available");
+        hardware.setTextColor(INK);
+        hardware.setChecked(getSharedPreferences("machine",MODE_PRIVATE).getBoolean("hardware",true));
+        vm.addView(hardware);
+        note(vm,"KVM is probed before boot; if inaccessible, uses multithreaded TCG. Guest may choose a different display resolution. Parallel may increase heat.");
         network = new CheckBox(this);
         network.setText("Share internet on next boot");
         network.setTextColor(INK);
@@ -101,7 +115,12 @@ public final class MachineActivity extends Page {
             permit(); return;
         }
         try {
-            engine.start(this,mode,1024 * (ram.getSelectedItemPosition()+1),network.isChecked());
+            int choice=performance.getSelectedItemPosition();
+            String[] profiles={"fast","balanced","parallel","quiet"};
+            getSharedPreferences("machine",MODE_PRIVATE).edit().putInt("performance",choice)
+                    .putBoolean("hardware",hardware.isChecked()).apply();
+            engine.start(this,mode,1024 * (ram.getSelectedItemPosition()+1),network.isChecked(),
+                    profiles[choice],hardware.isChecked());
             open(new Intent(this,ConsoleActivity.class).putExtra("starting",true)
                     .putExtra("import",mode.equals("arm64")));
         } catch (IOException | RuntimeException e) {

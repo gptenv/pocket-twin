@@ -16,6 +16,7 @@ final class LiveKeyboard extends TextView {
         void text(String text);
         void delete(int before,int after);
         void enter();
+        void key(int symbol);
     }
     private final Target target;
     private Editable composition=Editable.Factory.getInstance().newEditable("");
@@ -38,7 +39,7 @@ final class LiveKeyboard extends TextView {
     @Override public InputConnection onCreateInputConnection(EditorInfo info) {
         info.inputType=InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
-        info.imeOptions=EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        info.imeOptions=EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN
                 | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
         info.initialSelStart=info.initialSelEnd=0;
         return new BaseInputConnection(this,true) {
@@ -68,6 +69,19 @@ final class LiveKeyboard extends TextView {
             }
             @Override public boolean deleteSurroundingTextInCodePoints(int before,int after) {
                 return deleteSurroundingText(before,after);
+            }
+            @Override public boolean sendKeyEvent(KeyEvent event) {
+                int unicode=event.getUnicodeChar();
+                int symbol=unicode>=32 && unicode<=126?unicode:ConsoleActivity.physicalSymbol(event);
+                if(symbol==0) return super.sendKeyEvent(event);
+                if(event.getAction()==KeyEvent.ACTION_DOWN) {
+                    if(symbol==0xff08 && composition.length()>0) deleteSurroundingText(1,0);
+                    else {
+                        finishComposingText();
+                        target.key(symbol);
+                    }
+                }
+                return true;
             }
             @Override public boolean performEditorAction(int action) {
                 finishComposingText();

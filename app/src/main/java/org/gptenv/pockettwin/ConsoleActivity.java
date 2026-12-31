@@ -21,10 +21,12 @@ import android.view.WindowInsetsController;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -43,10 +45,12 @@ public final class ConsoleActivity extends Page {
     private Button reconnect;
     private boolean starting;
     private TouchChannel touch;
-    private boolean mouseMode, immersive;
-    private String machineLabel="Connecting…";
+    private boolean mouseMode, immersive, compatibilityKeyboard;
+    private String machineLabel="Connecting…", performanceLabel="";
+    private int frameRate;
     private LiveKeyboard composer;
-    private LinearLayout keyboardRow;
+    private LinearLayout keyboardRow, navigationBar;
+    private final Map<Integer,Button> modifiers=new LinkedHashMap<>();
     private Button keyboardButton;
     private final Map<Integer,Integer> heldKeys=new HashMap<>();
 
@@ -56,6 +60,8 @@ public final class ConsoleActivity extends Page {
         starting = getIntent().getBooleanExtra("starting",false);
         mouseMode = getSharedPreferences("viewer",MODE_PRIVATE).getBoolean("mouse",false);
         immersive = getSharedPreferences("viewer",MODE_PRIVATE).getBoolean("immersive",false);
+        compatibilityKeyboard=getSharedPreferences("viewer",MODE_PRIVATE).getBoolean("usbKeyboard",false);
+        frameRate=getSharedPreferences("viewer",MODE_PRIVATE).getInt("fps",30);
         getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         LinearLayout root = box(false);
         mount(root);
@@ -99,34 +105,14 @@ public final class ConsoleActivity extends Page {
         progress.setTextColor(INK);
         progress.setGravity(Gravity.CENTER);
         progress.setPadding(dp(12),dp(8),dp(12),dp(8));
-        progress.setOnClickListener(view -> {
-            progress.setVisibility(View.GONE);
-            watching = null;
-        });
+        // Status text must never consume a guest touch or obscure the guest
+        // navigation region after the user starts interacting.
+        progress.setClickable(false);
         frame.addView(progress,new FrameLayout.LayoutParams(MATCH,WRAP,Gravity.BOTTOM));
         reconnect = button(root,"Reconnect display",this::connect,MATCH);
         reconnect.setVisibility(View.GONE);
-        keyboardRow=box(true);
-        keyboardRow.setBackgroundColor(PANEL);
-        composer=new LiveKeyboard(this,new LiveKeyboard.Target() {
-            public void text(String text) { sendText(text); }
-            public void delete(int before,int after) {
-                if (session!=null) {
-                    for(int i=0;i<before;i++) session.tap(0xff08);
-                    for(int i=0;i<after;i++) session.tap(0xffff);
-                }
-            }
-            public void enter() { tap(0xff0d); }
-        });
-        composer.setTextColor(INK); composer.setTextSize(13); composer.setPadding(dp(10),0,dp(4),0);
-        composer.setGravity(Gravity.CENTER_VERTICAL);
-        keyboardRow.addView(composer,new LinearLayout.LayoutParams(0,MATCH,1));
-        button(keyboardRow,"Paste",this::paste,WRAP);
-        button(keyboardRow,"Enter",()->tap(0xff0d),WRAP);
-        button(keyboardRow,"Hide",this::hideKeyboard,WRAP);
-        root.addView(keyboardRow,new LinearLayout.LayoutParams(MATCH,dp(48)));
-        keyboardRow.setVisibility(View.GONE);
         LinearLayout keys = box(true);
+        navigationBar=keys;
         keys.setPadding(dp(3),dp(3),dp(3),dp(3));
         root.addView(keys,new LinearLayout.LayoutParams(MATCH,dp(64)));
         nav(keys,"‹","Back",()->navigate(11));
@@ -134,6 +120,28 @@ public final class ConsoleActivity extends Page {
         nav(keys,"▣","Switch",()->navigate(13));
         keyboardButton=nav(keys,"⌨","Keyboard",this::keyboard);
         nav(keys,"⋯","Menu",this::toolsMenu);
+        keyboardRow=box(false);
+        keyboardRow.setBackgroundColor(PANEL);
+        keyboardRow.setPadding(dp(3),dp(1),dp(3),dp(2));
+        LinearLayout composerRow=box(true);
+        composer=new LiveKeyboard(this,new LiveKeyboard.Target() {
+            public void text(String text) { sendText(text); }
+            public void delete(int before,int after) {
+                for(int i=0;i<before;i++) tap(0xff08);
+                for(int i=0;i<after;i++) tap(0xffff);
+            }
+            public void enter() { tap(0xff0d); }
+            public void key(int symbol) { tap(symbol); }
+        });
+        composer.setTextColor(INK); composer.setTextSize(12); composer.setPadding(dp(8),0,dp(4),0);
+        composer.setGravity(Gravity.CENTER_VERTICAL);
+        composerRow.addView(composer,new LinearLayout.LayoutParams(0,MATCH,1));
+        stripButton(composerRow,"Paste","Paste plain text",this::paste);
+        stripButton(composerRow,"⌄","Hide keyboard",this::hideKeyboard);
+        keyboardRow.addView(composerRow,new LinearLayout.LayoutParams(MATCH,dp(42)));
+        buildKeyStrip();
+        root.addView(keyboardRow,new LinearLayout.LayoutParams(MATCH,WRAP));
+        keyboardRow.setVisibility(View.GONE);
         applyImmersive();
     }
 
@@ -153,6 +161,97 @@ public final class ConsoleActivity extends Page {
         b.setTextSize(12); b.setContentDescription("Guest "+label);
         b.setPadding(0,0,0,0);
         return b;
+    }
+
+    private Button stripButton(LinearLayout row,String label,String description,Runnable run) {
+        Button b=button(row,label,run,WRAP);
+        b.setFocusable(false); b.setFocusableInTouchMode(false);
+        b.setContentDescription(description); b.setTextSize(14);
+        b.setMinimumHeight(0); b.setMinHeight(0);
+        b.setMinimumWidth(dp(44)); b.setMinWidth(dp(44));
+        b.setPadding(dp(10),0,dp(10),0);
+        b.setLayoutParams(new LinearLayout.LayoutParams(WRAP,MATCH));
+        android.widget.LinearLayout.LayoutParams lp=(android.widget.LinearLayout.LayoutParams)b.getLayoutParams();
+        lp.setMargins(dp(2),dp(2),dp(2),dp(2));
+        return b;
+    }
+
+    private LinearLayout keyScroller() {
+        HorizontalScrollView scroll=new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(true);
+        scroll.setFillViewport(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        LinearLayout row=box(true);
+        scroll.addView(row,new FrameLayout.LayoutParams(WRAP,MATCH));
+        keyboardRow.addView(scroll,new LinearLayout.LayoutParams(MATCH,dp(46)));
+        return row;
+    }
+    private void stripKey(LinearLayout row,String label,String description,int sym) {
+        stripButton(row,label,description,()->tap(sym));
+    }
+    private void modifier(LinearLayout row,String label,int sym) {
+        Button b=stripButton(row,label,label+" modifier, applies to next key",()->{
+            Button button=modifiers.get(sym);
+            button.setSelected(!button.isSelected());
+            styleModifier(button);
+        });
+        modifiers.put(sym,b);
+        styleModifier(b);
+    }
+    private void styleModifier(Button b) {
+        b.setTextColor(b.isSelected()?BG:INK);
+        b.setBackground(rounded(b.isSelected()?TEAL:BUTTON,9));
+    }
+    private int[] takeModifiers() {
+        int[] active=modifiers.entrySet().stream().filter(e->e.getValue().isSelected())
+                .mapToInt(Map.Entry::getKey).toArray();
+        clearModifiers();
+        return active;
+    }
+    private void clearModifiers() {
+        for(Button b:modifiers.values()) { b.setSelected(false); styleModifier(b); }
+    }
+    private void buildKeyStrip() {
+        // Independent horizontal rows; frequently used keys stay close to
+        // the left edge, with function/navigation/keypad keys a swipe away.
+        LinearLayout a=keyScroller(), b=keyScroller();
+        stripKey(a,"Esc","Escape",0xff1b);
+        stripKey(a,"Tab","Tab",0xff09);
+        modifier(a,"Ctrl",0xffe3); modifier(a,"Alt",0xffe9);
+        modifier(a,"Shift",0xffe1); modifier(a,"Meta",0xffeb);
+        stripKey(a,"⌫","Backspace",0xff08);
+        stripKey(a,"↵","Enter",0xff0d);
+        stripKey(a,"Space","Space",32);
+        stripKey(a,"Del","Delete",0xffff);
+        stripKey(a,"Ins","Insert",0xff63);
+        stripKey(a,"Caps","Caps Lock",0xffe5);
+        stripKey(a,"PrtSc","Print Screen",0xff61);
+        stripKey(a,"Pause","Pause",0xff13);
+        stripKey(a,"ScrLk","Scroll Lock",0xff14);
+        stripKey(a,"NumLk","Num Lock",0xff7f);
+        stripKey(a,"Menu","Context menu",0xff67);
+        stripButton(a,"‹","Guest Back",()->navigate(11));
+        stripButton(a,"⌂","Guest Home",()->navigate(12));
+        stripButton(a,"▣","Switch apps",()->navigate(13));
+        stripButton(a,"Vol+","Guest volume up",()->navigate(14));
+        stripButton(a,"Vol−","Guest volume down",()->navigate(15));
+        stripButton(a,"Power","Guest power",()->navigate(16));
+        stripKey(b,"←","Left arrow",0xff51);
+        stripKey(b,"↑","Up arrow",0xff52);
+        stripKey(b,"↓","Down arrow",0xff54);
+        stripKey(b,"→","Right arrow",0xff53);
+        stripKey(b,"Home","Text Home",0xff50);
+        stripKey(b,"End","Text End",0xff57);
+        stripKey(b,"Pg↑","Page Up",0xff55);
+        stripKey(b,"Pg↓","Page Down",0xff56);
+        for(int n=1;n<=12;n++) stripKey(b,"F"+n,"Function key "+n,0xffbd+n);
+        for(int n=0;n<=9;n++) stripKey(b,"KP"+n,"Keypad "+n,0xffb0+n);
+        stripKey(b,"KP+","Keypad plus",0xffab);
+        stripKey(b,"KP−","Keypad minus",0xffad);
+        stripKey(b,"KP×","Keypad multiply",0xffaa);
+        stripKey(b,"KP÷","Keypad divide",0xffaf);
+        stripKey(b,"KP.","Keypad decimal",0xffae);
+        stripKey(b,"KP↵","Keypad Enter",0xff8d);
     }
 
     @Override protected void onStart() {
@@ -198,6 +297,7 @@ public final class ConsoleActivity extends Page {
         display.invalidate();
         boolean wait = starting;
         machineLabel="Connecting…";
+        performanceLabel="";
         updateInputLabel();
         Rfb.Screen target = new Rfb.Screen() {
             boolean checked;
@@ -257,6 +357,7 @@ public final class ConsoleActivity extends Page {
         current = target;
         Rfb connection = new Rfb(new Machine(this),target);
         session = connection;
+        connection.setFrameRate(frameRate);
         new Thread(() -> connection.run(wait,importing),"Local QEMU display").start();
     }
     private Rfb.Screen current;
@@ -267,7 +368,8 @@ public final class ConsoleActivity extends Page {
         String mode=!mouseMode && touch!=null && touch.available()?"Touch":"Mouse";
         String architecture=machineLabel.split(" · ",2)[0];
         status.setText(architecture+" · "+mode);
-        status.setContentDescription(machineLabel+" · "+mode+". Network and SIM settings");
+        status.setContentDescription(machineLabel+" · "+mode+" · "+performanceLabel+". Network and performance");
+
     }
 
     private void connectTouch() {
@@ -335,9 +437,13 @@ public final class ConsoleActivity extends Page {
         new Thread(() -> {
             try {
                 String label = machine.status();
+                String info;
+                try {info=machine.performanceInfo();} catch(java.io.IOException ignored) {info="";}
+                final String perf=info;
                 runOnUiThread(() -> {
                     if (current == target && session != null) {
                         machineLabel=label;
+                        performanceLabel=perf;
                         updateInputLabel();
                     }
                 });
@@ -360,7 +466,7 @@ public final class ConsoleActivity extends Page {
 
     private void networkInfo() {
         new AlertDialog.Builder(this).setTitle(machineLabel)
-                .setMessage("NAT shares outbound access through Termux. The guest sees Ethernet. Check a web page inside Android to confirm connectivity. Choose your data SIM in Galaxy SIM manager. Shut down the guest before changing its network setting.")
+                .setMessage((performanceLabel.isEmpty()?"":performanceLabel+" · "+frameRate+" FPS viewer limit\n\n")+"NAT shares outbound access through Termux. The guest sees Ethernet. Check a web page inside Android to confirm connectivity. Choose your data SIM in Galaxy SIM manager. Shut down the guest before changing its network setting.")
                 .setNeutralButton("Galaxy SIM options",(dialog,which) -> go(LineActivity.class))
                 .setPositiveButton("OK",null).show();
     }
@@ -396,7 +502,7 @@ public final class ConsoleActivity extends Page {
             @Override public void available(String url) {
                 runOnUiThread(() -> {
                     if (link != local || session == null) return;
-                    session.text(url);
+                    sendText(url);
                     toast("Press Enter in the guest browser. Tap Phone again to cancel.");
                 });
             }
@@ -427,7 +533,12 @@ public final class ConsoleActivity extends Page {
         new Thread(() -> local.run(events),"One-use phone form").start();
     }
 
-    private void tap(int key) { if (session!=null) session.tap(key); }
+    private void sendKeys(byte[] packet) {
+        if(session==null || packet.length==0) return;
+        if(touch!=null && touch.keys(packet,compatibilityKeyboard)) return;
+        session.keys(packet);
+    }
+    private void tap(int key) { sendKeys(Rfb.tapPacket(key,takeModifiers())); }
     private void navigate(int command) {
         if (session==null) return;
         if (touch!=null && touch.navigation(command)) return;
@@ -446,8 +557,10 @@ public final class ConsoleActivity extends Page {
     private void toolsMenu() {
         String input=mouseMode?"Use multitouch":"Use mouse";
         String full=immersive?"Show phone system bars":"Hide phone system bars";
-        String[] items={input,full,"Paste text","Guest keys","Phone / SMS","Network and SIM",
-                "Display renderer","Reconnect display","Leave viewer"};
+        String[] items={input,full,"Paste text","Guest keyboard and keys","Phone / SMS","Network and SIM",
+                "Display renderer","Reconnect display","Leave viewer",
+                compatibilityKeyboard?"Use VirtIO keyboard":"Use compatibility keyboard (USB/PS2)",
+                "Viewer frame limit: "+frameRate+" FPS (tap to switch)"};
         new AlertDialog.Builder(this).setTitle("Guest controls").setItems(items,(d,i)->{
             switch(i) {
                 case 0:
@@ -468,17 +581,22 @@ public final class ConsoleActivity extends Page {
                 case 6: graphicsOptions(); break;
                 case 7: connect(); break;
                 case 8: finish(); break;
+                case 9:
+                    releaseKeys();
+                    compatibilityKeyboard=!compatibilityKeyboard;
+                    getSharedPreferences("viewer",MODE_PRIVATE).edit().putBoolean("usbKeyboard",compatibilityKeyboard).apply();
+                    if(touch==null || !touch.connected()) connectTouch();
+                    toast(compatibilityKeyboard?"Compatibility keyboard selected":"VirtIO keyboard selected"); break;
+                case 10:
+                    frameRate=frameRate==30?60:30;
+                    getSharedPreferences("viewer",MODE_PRIVATE).edit().putInt("fps",frameRate).apply();
+                    if(session!=null) session.setFrameRate(frameRate);
+                    toast("Viewer limit: "+frameRate+" FPS"); break;
             }
         }).show();
     }
     private void guestKeys() {
-        String[] labels={"Escape","Tab","Enter","Backspace","Space","Up","Down","Left","Right",
-                "Page up","Page down","Text home","Text end","Delete","F2","F12","Volume up","Volume down","Power"};
-        int[] symbols={0xff1b,0xff09,0xff0d,0xff08,32,0xff52,0xff54,0xff51,0xff53,
-                0xff55,0xff56,0xff50,0xff57,0xffff,0xffbf,0xffc9};
-        new AlertDialog.Builder(this).setTitle("Guest keys").setItems(labels,(d,i)->{
-            if (i<symbols.length) tap(symbols[i]); else navigate(14+i-symbols.length);
-        }).show();
+        if(keyboardRow.getVisibility()!=View.VISIBLE) keyboard();
     }
     private void sendText(String value) {
         if (session==null || value.isEmpty()) return;
@@ -489,7 +607,7 @@ public final class ConsoleActivity extends Page {
                 toast("The virtual US keyboard supports ASCII. Use the guest keyboard for other characters.");return;
             }
         }
-        session.text(value);
+        sendKeys(Rfb.textPacket(value,takeModifiers()));
     }
     private void paste() {
         ClipboardManager clipboard=getSystemService(ClipboardManager.class);
@@ -503,6 +621,8 @@ public final class ConsoleActivity extends Page {
         if (keyboardRow.getVisibility()==View.VISIBLE) {hideKeyboard();return;}
         if (session==null || display.bitmap==null) {toast("Connect to a running guest first.");return;}
         keyboardRow.setVisibility(View.VISIBLE);
+        navigationBar.setVisibility(View.GONE);
+        clearModifiers();
         keyboardButton.setSelected(true);
         keyboardButton.setText("⌨\nHide");
         composer.reset(); composer.requestFocus();
@@ -514,6 +634,8 @@ public final class ConsoleActivity extends Page {
         composer.reset();
         composer.clearFocus();
         keyboardRow.setVisibility(View.GONE);
+        navigationBar.setVisibility(View.VISIBLE);
+        clearModifiers();
         keyboardButton.setSelected(false);
         keyboardButton.setText("⌨\nKeyboard");
         display.requestFocus();
@@ -523,10 +645,11 @@ public final class ConsoleActivity extends Page {
         else navigate(11);
     }
 
-    private static int physicalSymbol(KeyEvent event) {
+    static int physicalSymbol(KeyEvent event) {
         int code=event.getKeyCode();
         if (code>=KeyEvent.KEYCODE_A && code<=KeyEvent.KEYCODE_Z) return 'a'+code-KeyEvent.KEYCODE_A;
         if (code>=KeyEvent.KEYCODE_0 && code<=KeyEvent.KEYCODE_9) return '0'+code-KeyEvent.KEYCODE_0;
+        if (code>=KeyEvent.KEYCODE_NUMPAD_0 && code<=KeyEvent.KEYCODE_NUMPAD_9) return 0xffb0+code-KeyEvent.KEYCODE_NUMPAD_0;
         if (code>=KeyEvent.KEYCODE_F1 && code<=KeyEvent.KEYCODE_F12) return 0xffbe+code-KeyEvent.KEYCODE_F1;
         switch(code) {
             case KeyEvent.KEYCODE_DPAD_LEFT: return 0xff51;
@@ -551,6 +674,17 @@ public final class ConsoleActivity extends Page {
             case KeyEvent.KEYCODE_META_LEFT: return 0xffeb;
             case KeyEvent.KEYCODE_META_RIGHT: return 0xffec;
             case KeyEvent.KEYCODE_CAPS_LOCK: return 0xffe5;
+            case KeyEvent.KEYCODE_INSERT: return 0xff63;
+            case KeyEvent.KEYCODE_SYSRQ: return 0xff61;
+            case KeyEvent.KEYCODE_BREAK: return 0xff13;
+            case KeyEvent.KEYCODE_SCROLL_LOCK: return 0xff14;
+            case KeyEvent.KEYCODE_NUM_LOCK: return 0xff7f;
+            case KeyEvent.KEYCODE_NUMPAD_ENTER: return 0xff8d;
+            case KeyEvent.KEYCODE_NUMPAD_ADD: return 0xffab;
+            case KeyEvent.KEYCODE_NUMPAD_SUBTRACT: return 0xffad;
+            case KeyEvent.KEYCODE_NUMPAD_MULTIPLY: return 0xffaa;
+            case KeyEvent.KEYCODE_NUMPAD_DIVIDE: return 0xffaf;
+            case KeyEvent.KEYCODE_NUMPAD_DOT: return 0xffae;
             case KeyEvent.KEYCODE_SPACE: return 32;
             case KeyEvent.KEYCODE_COMMA: return ',';
             case KeyEvent.KEYCODE_PERIOD: return '.';
@@ -580,19 +714,20 @@ public final class ConsoleActivity extends Page {
         if (event.getAction()==KeyEvent.ACTION_DOWN) {
             if (!heldKeys.containsKey(event.getKeyCode())) {
                 heldKeys.put(event.getKeyCode(),sym);
-                session.keyEvent(sym,true);
+                sendKeys(Rfb.keyPacket(sym,true));
             }
             return true;
         }
         if (event.getAction()==KeyEvent.ACTION_UP) {
             Integer previous=heldKeys.remove(event.getKeyCode());
-            if (previous!=null) session.keyEvent(previous,false);
+            if (previous!=null) sendKeys(Rfb.keyPacket(previous,false));
             return true;
         }
         return super.dispatchKeyEvent(event);
     }
     private void releaseKeys() {
-        if (session!=null) for(int sym:heldKeys.values()) session.keyEvent(sym,false);
+        if (session!=null) for(int sym:heldKeys.values()) sendKeys(Rfb.keyPacket(sym,false));
+        clearModifiers();
         heldKeys.clear();
     }
     final class DisplayView extends View {
@@ -672,6 +807,8 @@ public final class ConsoleActivity extends Page {
             if(type==MotionEvent.ACTION_DOWN) {
                 releaseInput();
                 if(!v.contains(e.getX(),e.getY()))return false;
+                progress.setVisibility(View.GONE);
+                watching=null;
                 if(keyboardRow.getVisibility()!=View.VISIBLE) requestFocus();
                 touchGesture=!realMouse(e) && !mouseMode && touch!=null && touch.available();
                 if(touchGesture) gestureChannel=touch;

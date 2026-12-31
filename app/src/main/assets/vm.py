@@ -23,7 +23,25 @@ os.umask(0o077)
 home = Path.home() / ".pocket-twin"
 home.mkdir(mode=0o700, exist_ok=True)
 os.chdir(home)
-port, boot, memory, network = sys.argv[1:]
+port, boot, memory, network = sys.argv[1:5]
+profile = sys.argv[5] if len(sys.argv) > 5 else "balanced"
+acceleration = sys.argv[6] if len(sys.argv) > 6 else "auto"
+PROFILES = {
+    "fast": (640, 1136, 4),
+    "balanced": (720, 1280, 4),
+    "parallel": (720, 1280, 6),
+    "quiet": (640, 1136, 2),
+}
+if profile not in PROFILES or acceleration not in ("auto", "tcg"):
+    raise ValueError("Invalid performance options")
+width, height, cores = PROFILES[profile]
+accelerator = "TCG"
+try:
+    # Don't assign more vCPUs than Termux is allowed to schedule.
+    cores = max(1, min(cores, len(os.sched_getaffinity(0))))
+except (AttributeError, OSError):
+    cores = max(1, min(cores, os.cpu_count() or 1))
+
 key = bytes.fromhex(sys.stdin.read(64))
 if (len(key) != 32 or boot not in ("cd", "disk", "arm64")
         or memory not in ("1024", "2048", "3072", "4096")):
@@ -54,6 +72,8 @@ stopped = threading.Event()
 display = Path("display-" + secrets.token_hex(8) + ".sock")
 named_display = False
 touch_available = False
+keyboard_available = False
+SCREEN_ID = "pt-screen"
 touch_lock = threading.Lock()
 guest = None
 failure = None
@@ -193,6 +213,30 @@ def display_disk(folder):
     return target.name
 
 
+def arm_acceleration(binary):
+    global accelerator
+    # Probe with no disks, no network and a paused minimal guest. A listed
+    # accelerator alone is insufficient: Android SELinux/permissions usually
+    # prevent ordinary Termux processes from opening /dev/kvm.
+    if acceleration == "auto" and os.access("/dev/kvm", os.R_OK | os.W_OK):
+        try:
+            probe = subprocess.run([binary, "-machine", "virt,gic-version=host",
+                                    "-accel", "kvm", "-cpu", "host", "-m", "128",
+                                    "-smp", "1", "-nodefaults", "-display", "none",
+                                    "-serial", "none", "-monitor", "stdio", "-S"],
+                                   input=b"quit\n", capture_output=True, timeout=8)
+            if probe.returncode == 0:
+                accelerator = "KVM"
+                print("KVM probe succeeded; hardware CPU virtualization selected", file=log)
+                return ["-machine", "virt,gic-version=host", "-accel", "kvm", "-cpu", "host"]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    accelerator = "TCG"
+    print("Using multithreaded TCG CPU emulation (KVM unavailable or disabled)", file=log)
+    return ["-machine", "virt,gic-version=3", "-accel", "tcg,thread=multi,tb-size=384",
+            "-cpu", "max,pauth-impdef=on"]
+
+
 def arm_args():
     binary = shutil.which("qemu-system-aarch64")
     if not binary:
@@ -214,16 +258,17 @@ def arm_args():
         temp.replace(variables)
     identity = uuid.UUID((folder / "machine.uuid").read_text().strip())
     net = "user,model=virtio-net-pci,mac=52:54:00:" + identity.bytes[-3:].hex(":")
-    return [binary, "-name", "PocketTwinArm", "-machine", "virt,gic-version=3",
-            "-accel", "tcg,thread=multi,tb-size=384", "-cpu", "max,pauth-impdef=on",
-            "-smp", "4", "-m", memory, "-uuid", str(identity),
+    engine = arm_acceleration(binary)
+    return [binary, "-name", "PocketTwinArm", *engine,
+            "-smp", str(cores), "-m", memory, "-uuid", str(identity),
+            "-object", "iothread,id=pt-disk",
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", "if=pflash,format=raw,file=arm64/vars.fd",
-            "-drive", f"if=none,id=a,file=arm64/{system},format=qcow2",
-            "-device", "virtio-blk-pci,drive=a,bootindex=1",
-            "-drive", "if=none,id=b,file=arm64/vdb.qcow2,format=qcow2",
-            "-device", "virtio-blk-pci,drive=b",
-            "-device", "virtio-gpu-pci,xres=720,yres=1280", "-device", "virtio-rng-pci",
+            "-drive", f"if=none,id=a,file=arm64/{system},format=qcow2,cache=writeback,aio=threads",
+            "-device", "virtio-blk-pci,drive=a,bootindex=1,iothread=pt-disk",
+            "-drive", "if=none,id=b,file=arm64/vdb.qcow2,format=qcow2,cache=writeback,aio=threads",
+            "-device", "virtio-blk-pci,drive=b,iothread=pt-disk",
+            "-device", f"virtio-gpu-pci,id=pt-screen,xres={width},yres={height}", "-device", "virtio-rng-pci",
             "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet",
             "-nic", net if network == "on" else "none"]
 
@@ -248,7 +293,7 @@ def x86_args():
     # The guest sees a virtual IDE disk and an optional read-only CD. No host devices or shares.
     args = [binary, "-name", "PocketTwin", "-machine", "pc,accel=tcg", "-cpu", "max",
             "-smp", "2", "-m", memory, "-uuid", str(machine_id),
-            "-vga", "std", "-usb", "-device", "usb-tablet",
+            "-vga", "none", "-device", "VGA,id=pt-screen", "-usb", "-device", "usb-tablet",
             "-drive", "file=android.img,format=raw,if=ide,index=0",
             "-nic", net if network == "on" else "none"]
     if boot == "cd":
@@ -284,19 +329,29 @@ def watch_boot(channel):
 
 
 def start():
-    global named_display, touch_available
+    global named_display, touch_available, keyboard_available
     args = arm_args() if boot == "arm64" else x86_args()
     # Older QEMU builds lack the multi-touch PCI device. Retain the USB
     # tablet for firmware menus, mouse use and distributions without its driver.
     try:
         devices = subprocess.run([args[0], "-device", "help"], capture_output=True,
                                  timeout=15, check=True)
-        touch_available = b'"virtio-multitouch-pci"' in devices.stdout + devices.stderr
+        available_devices = devices.stdout + devices.stderr
+        touch_available = b'"virtio-multitouch-pci"' in available_devices
+        keyboard_available = b'"virtio-keyboard-pci"' in available_devices
     except (OSError, subprocess.SubprocessError):
         touch_available = False
+        keyboard_available = False
+    # Bind the direct input devices to the display. QMP events addressed to
+    # this display favor the bound device; unaddressed mouse and compatibility
+    # keyboard events use the unbound USB/PS2 devices. This also routes BTN_TOUCH
+    # to the correct multitouch device on older QEMU, even after mouse_set.
     if touch_available:
-        args.extend(["-device", "virtio-multitouch-pci", "-device", "virtio-keyboard-pci"])
-        print("Virtual multitouch screen enabled", file=log)
+        args.extend(["-device", f"virtio-multitouch-pci,display={SCREEN_ID}"])
+        print("Virtual multitouch screen enabled (display-bound)", file=log)
+    if keyboard_available:
+        args.extend(["-device", f"virtio-keyboard-pci,display={SCREEN_ID}"])
+        print("Virtual keyboard enabled (display-bound)", file=log)
     progress("Starting QEMU and waiting for its monitor")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
@@ -427,14 +482,57 @@ def touch_events(old, new):
     def event(kind, slot, tracking, axis="x", value=0):
         return {"type": "mtt", "data": {"type": kind, "slot": slot,
                 "tracking-id": tracking, "axis": axis, "value": value}}
-    events = [event("end", slot, -1) for slot in sorted(old.keys() - new.keys())]
+    # QEMU 10.0/10.1's VirtIO MultiTouch advertises EV_KEY BTN_TOUCH.
+    # Android interprets contacts as hovering until that bit is pressed.
+    # Later QEMU releases no longer advertise mouse buttons on this device;
+    # an unmatched touch button on an unbound USB tablet is ignored.
+    events = []
+    if not old and new:
+        events.append({"type": "btn", "data": {"button": "touch", "down": True}})
+    events.extend(event("end", slot, -1) for slot in sorted(old.keys() - new.keys()))
     for slot, (x, y) in sorted(new.items()):
         if old.get(slot) == (x, y):
             continue
-        events.extend([event("update" if slot in old else "begin", slot, slot + 1),
-                       event("data", slot, slot + 1, "x", x),
-                       event("data", slot, slot + 1, "y", y)])
+        events.extend([event("update" if slot in old else "begin", slot, slot),
+                       event("data", slot, slot, "x", x),
+                       event("data", slot, slot, "y", y)])
+    if old and not new:
+        events.append({"type": "btn", "data": {"button": "touch", "down": False}})
     return events
+
+
+# X11 keysyms from the Java keyboard encoder; QMP qcodes are explicit and
+# never constructed from arbitrary guest/host strings.
+KEY_CODES = {
+    **{ord(c): c for c in "abcdefghijklmnopqrstuvwxyz0123456789"},
+    **dict(zip(map(ord, "`-=[]\\;',./ "), ("grave_accent", "minus", "equal", "bracket_left",
+                 "bracket_right", "backslash", "semicolon", "apostrophe", "comma", "dot", "slash", "spc"))),
+    0xff08: "backspace", 0xff09: "tab", 0xff0d: "ret", 0xff1b: "esc",
+    0xff50: "home", 0xff51: "left", 0xff52: "up", 0xff53: "right", 0xff54: "down",
+    0xff55: "pgup", 0xff56: "pgdn", 0xff57: "end", 0xff63: "insert",
+    0xffff: "delete", 0xff13: "pause", 0xff14: "scroll_lock", 0xff61: "print",
+    0xff7f: "num_lock", 0xffe1: "shift", 0xffe2: "shift_r", 0xffe3: "ctrl",
+    0xffe4: "ctrl_r", 0xffe5: "caps_lock", 0xffe9: "alt", 0xffea: "alt_r",
+    0xffeb: "meta_l", 0xffec: "meta_r", 0xff67: "menu",
+    **{0xffbe + n: f"f{n+1}" for n in range(12)},
+    **{0xffb0 + n: f"kp_{n}" for n in range(10)},
+    0xff8d: "kp_enter", 0xffaa: "kp_multiply", 0xffab: "kp_add",
+    0xffad: "kp_subtract", 0xffae: "kp_decimal", 0xffaf: "kp_divide",
+}
+
+
+def key_event(code, pressed, bound):
+    args = {"events": [{"type": "key", "data": {
+            "key": {"type": "qcode", "data": code}, "down": pressed}}]}
+    if bound:
+        args["device"] = SCREEN_ID
+    execute("input-send-event", args)
+
+
+def send_touch(events):
+    # The display binding matters: without it BTN_TOUCH can be delivered to
+    # the absolute USB tablet while the MT slot events reach another device.
+    execute("input-send-event", {"device": SCREEN_ID, "events": events})
 
 
 def touch_session(peer):
@@ -447,6 +545,7 @@ def touch_session(peer):
     mouse_mask = 0
     mouse_x = mouse_y = 0
     mouse_selected = False
+    held_keys = set()
 
     def mouse_events(x, y, mask, old, wheel=0):
         events = [{"type": "abs", "data": {"axis": "x", "value": x}},
@@ -465,6 +564,33 @@ def touch_session(peer):
         peer.settimeout(None)
         while True:
             count = receive(peer, 1)[0]
+            if count in (18, 19):
+                length = struct.unpack(">H", receive(peer, 2))[0]
+                if not 1 <= length <= 32:
+                    raise ValueError("Invalid keyboard batch size")
+                data = receive(peer, length * 8)
+                strokes = []
+                for kind, down, reserved, symbol in struct.iter_unpack(">BBHI", data):
+                    if kind != 4 or down > 1 or reserved != 0 or symbol not in KEY_CODES:
+                        raise ValueError("Invalid guest key event")
+                    strokes.append((KEY_CODES[symbol], bool(down)))
+                bound = count == 18 and keyboard_available
+                try:
+                    for code, down in strokes:
+                        with qmp_lock:
+                            key_event(code, down, bound)
+                        if down:
+                            held_keys.add((code, bound))
+                        else:
+                            held_keys.discard((code, bound))
+                        # Separate SYN_REPORTs and give the guest time to consume
+                        # a press before releasing it, including USB HID polls.
+                        time.sleep(0.015)
+                    peer.sendall(b"1")
+                except RuntimeError as error:
+                    print("Keyboard delivery failed:", error, file=log)
+                    peer.sendall(b"0")
+                continue
             if count == 17:
                 mask, x, y, wheel = struct.unpack(">BHHb", receive(peer, 6))
                 if mask > 7 or x > 32767 or y > 32767 or abs(wheel) > 12:
@@ -476,7 +602,7 @@ def touch_session(peer):
                         # mouse events so clicks and coordinates reach one device.
                         if not mouse_selected or (mask and not mouse_mask):
                             mice = execute("query-mice")
-                            tablet = next((m for m in mice if m["absolute"]), None)
+                            tablet = next((m for m in mice if m["absolute"] and "tablet" in m["name"].lower()), None)
                             if tablet is None:
                                 raise RuntimeError("No absolute pointing device")
                             execute("human-monitor-command", {"command-line": f"mouse_set {tablet['index']}"})
@@ -492,8 +618,17 @@ def touch_session(peer):
                         14: ["volumeup"], 15: ["volumedown"], 16: ["power"]}[count]
                 try:
                     with qmp_lock:
-                        execute("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys],
-                                             "hold-time": 60})
+                        if keyboard_available:
+                            # Android-specific keys are delivered through the
+                            # virtual evdev keyboard, not USB keyboard scancodes.
+                            for code in keys:
+                                key_event(code, True, True)
+                            time.sleep(0.055)
+                            for code in reversed(keys):
+                                key_event(code, False, True)
+                        else:
+                            execute("send-key", {"keys": [{"type": "qcode", "data": key} for key in keys],
+                                                 "hold-time": 60})
                     peer.sendall(b"1")
                 except RuntimeError:
                     peer.sendall(b"0")
@@ -512,8 +647,9 @@ def touch_session(peer):
             if events:
                 try:
                     with qmp_lock:
-                        execute("input-send-event", {"events": events})
-                except RuntimeError:
+                        send_touch(events)
+                except RuntimeError as error:
+                    print("Touch delivery failed:", error, file=log)
                     # Firmware or a guest without an active input driver.
                     peer.sendall(b"0")
                     continue
@@ -523,13 +659,19 @@ def touch_session(peer):
         try:
             if previous:
                 with qmp_lock:
-                    execute("input-send-event", {"events": touch_events(previous, {})})
+                    send_touch(touch_events(previous, {}))
             if mouse_mask:
                 with qmp_lock:
                     execute("input-send-event", {"events": mouse_events(mouse_x, mouse_y, 0, mouse_mask)})
         except (RuntimeError, OSError, EOFError):
             pass
         finally:
+            for code, bound in held_keys:
+                try:
+                    with qmp_lock:
+                        key_event(code, False, bound)
+                except (RuntimeError, OSError, EOFError):
+                    pass
             touch_lock.release()
 
 
@@ -552,12 +694,18 @@ def serve(peer):
             if command == b"V":
                 relay_display(peer)
                 return
-            if command == b"T":
+            if command in (b"T", b"I"):
                 touch_session(peer)
                 return
             if command == b"S":
                 respond(peer, "OK")
                 peer.sendall((b"A" if boot == "arm64" else b"X") + (b"1" if network == "on" else b"0"))
+                return
+            if command == b"E":
+                respond(peer, "OK")
+                description = (f"{accelerator} · {cores} vCPU · {width}×{height} requested"
+                               if boot == "arm64" else "TCG · 2 vCPU")
+                respond(peer, description)
                 return
             if command == b"B":
                 respond(peer, "OK")

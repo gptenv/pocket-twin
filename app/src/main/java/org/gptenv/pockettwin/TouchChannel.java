@@ -22,18 +22,41 @@ final class TouchChannel implements AutoCloseable {
         queue.offer(0,() -> {
             try {
                 if (closed) return;
-                machine.attach(socket,'T');
+                machine.attach(socket,'I');
+                socket.setSoTimeout(12000);
                 in = new DataInputStream(socket.getInputStream());
                 out = new DataOutputStream(socket.getOutputStream());
                 available = in.readUnsignedByte()== '1';
                 connected = true;
                 if (!closed) listener.state(available,available?"":"Guest has no virtual touchscreen. Using mouse.");
             } catch (IOException ex) {
-                fail("Virtual touchscreen unavailable. Mouse mode is available.");
+                fail("Updated input runtime unavailable. Shut down the guest and restart it to activate the new input devices.");
             }
         });
     }
     boolean available() { return available && !closed; }
+    boolean connected() { return connected && !closed; }
+
+    boolean keys(byte[] events,boolean compatibility) {
+        if (!connected()) return false;
+        if (events.length==0 || events.length%8!=0) return false;
+        if (!queue.offer(0,()->{
+            try {
+                for(int offset=0;offset<events.length && !closed;) {
+                    int size=Math.min(32*8,events.length-offset);
+                    out.writeByte(compatibility?19:18);
+                    out.writeShort(size/8);
+                    out.write(events,offset,size);
+                    if(in.readUnsignedByte()!='1') {
+                        fail("Guest keyboard input rejected. Try the compatibility keyboard and reconnect.");
+                        return;
+                    }
+                    offset+=size;
+                }
+            } catch(IOException ex) {fail("Guest keyboard disconnected. Reconnect.");}
+        })) fail("Keyboard input stalled. Reconnect.");
+        return true;
+    }
     boolean navigation(int command) {
         if (!connected || closed) return false;
         return queue.offer(0,() -> {

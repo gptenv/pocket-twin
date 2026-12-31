@@ -25,6 +25,8 @@ final class Rfb implements Closeable {
     private final Machine machine;
     private final InputQueue input = new InputQueue("Guest mouse and keyboard");
     private int pointerMask;
+    private volatile int frameRate=30;
+    private long lastRequestNanos;
     private volatile Socket socket;
     private volatile boolean closed;
     private volatile DataOutputStream output;
@@ -36,6 +38,8 @@ final class Rfb implements Closeable {
         this.machine = machine;
         this.screen = screen;
     }
+
+    void setFrameRate(int fps) { frameRate=fps>=60?60:30; }
 
     void run(boolean starting) {
         run(starting,false);
@@ -60,6 +64,7 @@ final class Rfb implements Closeable {
                 opened = true;
                 input.clear();
                 output = out;
+                lastRequestNanos=0;
                 request(false);
                 client.setSoTimeout(30000);
                 update(in);
@@ -136,7 +141,7 @@ final class Rfb implements Closeable {
         if (type == 3) { in.readFully(new byte[3]); discardText(in); return; }
         if (type != 0) throw new IOException();
         in.readUnsignedByte();
-        boolean resized = false;
+        boolean resized = false, changed=false;
         for (int i = in.readUnsignedShort(); i > 0; i--) {
             int x = in.readUnsignedShort(), y = in.readUnsignedShort();
             int w = in.readUnsignedShort(), h = in.readUnsignedShort();
@@ -144,6 +149,7 @@ final class Rfb implements Closeable {
             if (encoding == -223) { resize(w,h); resized = true; continue; }
             if (encoding != 0 || x+w > surface.getWidth() || y+h > surface.getHeight()) throw new IOException();
             if (w == 0 || h == 0) continue;
+            changed=true;
             for (int row = 0; row < h;) {
                 int rows = Math.min(h-row,colors.length / w);
                 int n = rows*w;
@@ -154,7 +160,14 @@ final class Rfb implements Closeable {
                 row += rows;
             }
         }
-        screen.frame(surface);
+        if(changed || resized) screen.frame(surface);
+        // A continuously changing VM can otherwise flood the loopback socket,
+        // decoder and GPU presenter. Do not throttle input, only frame requests.
+        long remaining=1_000_000_000L/frameRate-(System.nanoTime()-lastRequestNanos);
+        if(remaining>0) {
+            try { Thread.sleep(remaining/1_000_000L,(int)(remaining%1_000_000L)); }
+            catch(InterruptedException ex) { Thread.currentThread().interrupt(); throw new IOException(ex); }
+        }
         request(!resized);
     }
 
@@ -162,6 +175,7 @@ final class Rfb implements Closeable {
         DataOutputStream out = output;
         if (out == null || closed) return;
         int w = surface.getWidth(), h = surface.getHeight();
+        lastRequestNanos=System.nanoTime();
         out.write(new byte[]{3,(byte)(incremental ? 1 : 0),0,0,0,0,
                 (byte)(w>>>8),(byte)w,(byte)(h>>>8),(byte)h});
     }
@@ -216,31 +230,35 @@ final class Rfb implements Closeable {
         key(stream,sym,true); key(stream,sym,false);
         if (shift) key(stream,0xffe1,false);
     }
-    void tap(int sym) {
+    static byte[] tapPacket(int sym,int... modifiers) {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        for(int modifier:modifiers) key(bytes,modifier,true);
         typed(bytes,sym);
-        send(bytes.toByteArray());
+        for(int i=modifiers.length-1;i>=0;i--) key(bytes,modifiers[i],false);
+        return bytes.toByteArray();
     }
-    void text(String value) {
+    static byte[] textPacket(String value,int... modifiers) {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         for (int i=0;i<value.length();i++) {
             char c=value.charAt(i);
             if (c=='\n') c=0xff0d;
             else if (c=='\t') c=0xff09;
+            if(i==0) for(int modifier:modifiers) key(bytes,modifier,true);
             typed(bytes,c);
+            if(i==0) for(int j=modifiers.length-1;j>=0;j--) key(bytes,modifiers[j],false);
         }
-        send(bytes.toByteArray());
+        return bytes.toByteArray();
     }
-    void keyEvent(int symbol,boolean pressed) {
+    static byte[] keyPacket(int symbol,boolean pressed) {
         ByteArrayOutputStream bytes=new ByteArrayOutputStream();
         key(bytes,symbol,pressed);
-        send(bytes.toByteArray());
+        return bytes.toByteArray();
     }
-    void shortcut(int modifier,int symbol) {
-        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
-        key(bytes,modifier,true); key(bytes,symbol,true); key(bytes,symbol,false);
-        key(bytes,modifier,false); send(bytes.toByteArray());
-    }
+    void tap(int sym) { send(tapPacket(sym)); }
+    void text(String value) { send(textPacket(value)); }
+    void keyEvent(int symbol,boolean pressed) { send(keyPacket(symbol,pressed)); }
+    void shortcut(int modifier,int symbol) { send(tapPacket(symbol,modifier)); }
+    void keys(byte[] packet) { send(packet); }
 
     private void disconnect() {
         Socket client = socket;
