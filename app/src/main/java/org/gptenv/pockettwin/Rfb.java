@@ -26,11 +26,11 @@ final class Rfb implements Closeable {
     private final InputQueue input = new InputQueue("Guest mouse and keyboard");
     private int pointerMask;
     private volatile int frameRate=30;
-    private long lastRequestNanos;
+    private volatile long lastRequestNanos;
     private volatile Socket socket;
     private volatile boolean closed;
     private volatile DataOutputStream output;
-    private Bitmap surface;
+    private volatile Bitmap surface;
     private final ByteBuffer strip = ByteBuffer.allocate(256 * 1024).order(ByteOrder.LITTLE_ENDIAN);
     private final int[] colors = new int[strip.capacity() / 4];
 
@@ -178,6 +178,20 @@ final class Rfb implements Closeable {
         lastRequestNanos=System.nanoTime();
         out.write(new byte[]{3,(byte)(incremental ? 1 : 0),0,0,0,0,
                 (byte)(w>>>8),(byte)w,(byte)(h>>>8),(byte)h});
+    }
+
+    // Called from the UI. Serialize the request with pointer and key writes
+    // and never block the Android main thread on a stalled guest.
+    void refresh() {
+        DataOutputStream stream=output;
+        if(stream==null || closed)return;
+        input.offer(4096,()->{
+            try {
+                synchronized(Rfb.this) {
+                    if(output==stream && !closed) request(false);
+                }
+            } catch(IOException e) { if(output==stream)disconnect(); }
+        });
     }
 
     private void send(byte[] packet) { send(packet,0); }

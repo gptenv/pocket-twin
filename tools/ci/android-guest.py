@@ -78,6 +78,10 @@ with tempfile.TemporaryDirectory(prefix="pt-") as temp:
             time.sleep(10)
         else:
             raise RuntimeError("Android did not expose a ready input service")
+        # This is a fresh disposable CI guest. Its first visible frame
+        # can be the swipe-only lock screen even after boot completion.
+        adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        adb("shell", "wm", "dismiss-keyguard")
         adb("shell", "am", "start", "-W", "-a", "android.settings.SETTINGS")
         def screen():
             adb("shell", "uiautomator", "dump", "/data/local/tmp/pt-ui.xml")

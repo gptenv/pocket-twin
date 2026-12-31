@@ -54,6 +54,12 @@ public final class ConsoleCheck {
                 String phase = machine.bootProgress();
                 if (!phase.equals(previous)) System.out.println("Boot stage " + (phase.isEmpty() ? "complete" : phase));
                 previous = phase;
+                if (i%15==0) {
+                    System.out.println("Guest frame " + b.getWidth()+"x"+b.getHeight() + " at " + (i*2) + "s");
+                    System.out.println(machine.inputInfo());
+                }
+                if (i==45 && "Starting firmware".equals(phase))
+                    throw new AssertionError("Stalled at UEFI for 90s before the kernel");
                 if (!phase.isEmpty()) continue;
                 synchronized (b) {
                     long visible = java.util.Arrays.stream(b.pixels).filter(p -> (p&0xffffff)!=0).count();
@@ -71,7 +77,7 @@ public final class ConsoleCheck {
                         visibleSince = -1;
                         continue;
                     }
-                    if (visibleSince < 0) visibleSince=i;
+                    if (visibleSince < 0) {visibleSince=i;viewer.refresh();}
                     if (i-visibleSince >= 10 && i%3==0) {
                         System.out.println("Android booted with " + visible + " non-black pixels and " + bright + " bright pixels.");
                         return;

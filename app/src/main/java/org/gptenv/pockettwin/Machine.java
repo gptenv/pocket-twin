@@ -101,6 +101,7 @@ final class Machine {
         try (Socket socket = new Socket()) {
             attach(socket,'B');
             switch (socket.getInputStream().read()) {
+                case 'P': return "Guest kernel panic. Shut down the guest and use display recovery.";
                 case 'F': return "Starting firmware";
                 case 'K': return "Starting the ARM64 kernel";
                 case 'I': return "Loading Android services";
@@ -110,7 +111,8 @@ final class Machine {
                 case 'C': return "Preparing Android apps. The screen can stay dark for several minutes.";
                 case 'U': return "Loading Android interface resources";
                 case 'R': return "Android is restarting its app process";
-                default: return "";
+                case 'D': case '-': return "";
+                default: throw new IOException("Unknown guest boot stage");
             }
         }
     }
