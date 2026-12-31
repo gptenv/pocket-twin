@@ -1,0 +1,46 @@
+name: Boot ARM64 Android through the viewer
+on:
+  push:
+    branches: [main, fix-arm64-uefi-display]
+    paths:
+      - app/src/main/assets/vm.py
+      - app/src/main/java/org/gptenv/pockettwin/Rfb.java
+      - tools/ci/guest-display.py
+      - tools/ci/ConsoleCheck.java
+      - .github/workflows/guest-display.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  display:
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: balanced
+            mode: native
+          - profile: ultra
+            mode: android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare viewer and verified guest
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-efi-aarch64 qemu-utils adb ipxe-qemu
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"
+          mkdir classes
+          javac -cp "${ANDROID_HOME}/platforms/android-36/android.jar" -d classes app/src/main/java/org/gptenv/pockettwin/{Machine,LaunchResult,LaunchMessage,Rfb,InputQueue,TouchChannel,Viewport}.java tools/ci/{Bitmap,ConsoleCheck,InputCheck}.java
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/arm64.zip" https://github.com/jqssun/android-lineage-qemu/releases/download/v2026.12.17/UTM-VM-lineage-24.0-20261217-jqssun-virtio_arm64only.zip
+      - name: Check the Java framebuffer through Android boot
+        env:
+          POCKET_TWIN_SCREENSHOT: ${{ runner.temp }}/screen.png
+        run: POCKET_TWIN_ARM_ZIP="$RUNNER_TEMP/arm64.zip" python3 tools/ci/guest-display.py ${{ matrix.profile }} ${{ matrix.mode }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: display-${{ matrix.profile }}
+          path: ${{ runner.temp }}/screen.png

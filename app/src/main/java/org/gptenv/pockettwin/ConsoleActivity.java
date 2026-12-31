@@ -43,7 +43,10 @@ public final class ConsoleActivity extends Page {
     private PhoneLink link;
     private Button status;
     private Button reconnect;
-    private boolean starting;
+    private boolean starting, recovery;
+    private volatile boolean hideProgress;
+    private long lastFrameTime;
+    private String bootLabel = "";
     private TouchChannel touch;
     private boolean mouseMode, immersive, compatibilityKeyboard;
     private String machineLabel="Connecting…", performanceLabel="";
@@ -60,6 +63,7 @@ public final class ConsoleActivity extends Page {
         super.onCreate(state);
         if (work) { finish(); return; }
         starting = getIntent().getBooleanExtra("starting",false);
+        recovery = getIntent().getBooleanExtra("recovery",false);
         mouseMode = getSharedPreferences("viewer",MODE_PRIVATE).getBoolean("mouse",false);
         immersive = getSharedPreferences("viewer",MODE_PRIVATE).getBoolean("immersive",false);
         compatibilityKeyboard=getSharedPreferences("viewer",MODE_PRIVATE).getBoolean("usbKeyboard",false);
@@ -260,7 +264,7 @@ public final class ConsoleActivity extends Page {
         super.onStart();
         if (!work) {
             connect();
-            if (getSharedPreferences("viewer",MODE_PRIVATE).getBoolean("vulkan",true)) startGpu();
+            if (!recovery && getSharedPreferences("viewer",MODE_PRIVATE).getBoolean("vulkan",true)) startGpu();
             else graphics.setText("Canvas");
         }
     }
@@ -289,6 +293,9 @@ public final class ConsoleActivity extends Page {
         progress.setVisibility(View.GONE);
         closeLink();
         if (session != null) session.close();
+        hideProgress = false;
+        bootLabel = "";
+        lastFrameTime = 0;
         boolean importing = starting && getIntent().getBooleanExtra("import",false);
         reconnect.setVisibility(View.GONE);
         banner.setText(importing ? "Waiting for Termux to start ARM64 Android…"
@@ -349,6 +356,7 @@ public final class ConsoleActivity extends Page {
                         connectTouch();
                         showStatus(this);
                     }
+                    lastFrameTime=android.os.SystemClock.elapsedRealtime();
                     display.setBitmap(latest);
                     if (gpu != null) gpu.frame(latest);
                     banner.setVisibility(View.GONE);
@@ -380,7 +388,7 @@ public final class ConsoleActivity extends Page {
         touch=new TouchChannel(new Machine(this),(available,reason)->runOnUiThread(()->{
             if (current!=target || session==null) return;
             if (!available && !reason.isEmpty()) toast(reason);
-            if(display.bitmap!=null) touch.dimensions(display.bitmap.getWidth(),display.bitmap.getHeight());
+            if(touch!=null && display.bitmap!=null) touch.dimensions(display.bitmap.getWidth(),display.bitmap.getHeight());
             updateInputLabel();
             display.releaseInput();
         }));
@@ -395,6 +403,7 @@ public final class ConsoleActivity extends Page {
     }
 
     private void chooseGpu(boolean enabled) {
+        recovery=false;
         getSharedPreferences("viewer",MODE_PRIVATE).edit().putBoolean("vulkan",enabled).apply();
         stopGpu();
         if (enabled) startGpu();
@@ -451,12 +460,45 @@ public final class ConsoleActivity extends Page {
                     }
                 });
                 if (!label.startsWith("ARM64")) return;
+                final long since=android.os.SystemClock.elapsedRealtime();
+                String previous=null;
+                int failures=0;
                 while (watching == target) {
-                    String message = machine.bootProgress();
+                    String stage;
+                    try {
+                        stage=machine.bootProgress();
+                        failures=0;
+                    } catch(java.io.IOException error) {
+                        if (++failures < 3) {Thread.sleep(2000);continue;}
+                        runOnUiThread(()->{
+                            if(watching!=target)return;
+                            progress.setText("Lost contact with Termux. Check the running guest.");
+                            progress.setVisibility(View.VISIBLE);
+                            reconnect.setVisibility(View.VISIBLE);
+                        });
+                        return;
+                    }
+                    final String message=stage;
+                    final boolean changed=!message.equals(previous);
+                    previous=message;
                     runOnUiThread(() -> {
-                        if (watching != target) return;
-                        progress.setText(message + "  ·  Tap to hide");
-                        progress.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+                        if (watching != target || session==null) return;
+                        long elapsed=android.os.SystemClock.elapsedRealtime()-since;
+                        bootLabel=message.isEmpty()?"Android boot complete":message;
+                        if (message.isEmpty()) {
+                            // A stale incremental update can otherwise leave the
+                            // firmware's blank screen in place after handoff.
+                            session.refresh();
+                            progress.setVisibility(View.GONE);
+                            return;
+                        }
+                        if(changed)hideProgress=false;
+                        if(changed || android.os.SystemClock.elapsedRealtime()-lastFrameTime>15000)
+                            session.refresh();
+                        boolean dark=screenLooksBlank();
+                        String clock=String.format(java.util.Locale.US,"%d:%02d",elapsed/60000,(elapsed/1000)%60);
+                        progress.setText(clock+"  ·  "+message+(dark?"":"  ·  Tap to hide"));
+                        progress.setVisibility(!dark && hideProgress ? View.GONE : View.VISIBLE);
                     });
                     if (message.isEmpty()) return;
                     Thread.sleep(5000);
@@ -465,6 +507,17 @@ public final class ConsoleActivity extends Page {
                 Thread.currentThread().interrupt();
             } catch (java.io.IOException ignored) { /* Compatible with older runtimes. */ }
         },"Guest network status").start();
+    }
+
+    private boolean screenLooksBlank() {
+        Bitmap image=display.bitmap;
+        if(image==null)return true;
+        synchronized(image) {
+            for(int y=0;y<image.getHeight();y+=Math.max(1,image.getHeight()/24))
+                for(int x=0;x<image.getWidth();x+=Math.max(1,image.getWidth()/16))
+                    if((image.getPixel(x,y)&0xf8f8f8)!=0)return false;
+        }
+        return true;
     }
 
     private void networkInfo() {
@@ -563,7 +616,7 @@ public final class ConsoleActivity extends Page {
         String[] items={input,full,"Paste text","Guest keyboard and keys","Phone / SMS","Network and SIM",
                 "Display renderer","Reconnect display","Leave viewer",
                 compatibilityKeyboard?"Use VirtIO keyboard":"Use compatibility keyboard (USB/PS2)",
-                "Viewer frame limit: "+frameRate+" FPS (tap to switch)","Input diagnostics"};
+                "Viewer frame limit: "+frameRate+" FPS (tap to switch)","Boot and input diagnostics"};
         new AlertDialog.Builder(this).setTitle("Guest controls").setItems(items,(d,i)->{
             switch(i) {
                 case 0:
@@ -711,8 +764,11 @@ public final class ConsoleActivity extends Page {
             try {info=new Machine(this).inputInfo();}
             catch(java.io.IOException ex){info="Runtime unavailable or older build. Restart the guest.";}
             final String details=info;
-            runOnUiThread(()->new AlertDialog.Builder(this).setTitle("Input diagnostics")
-                    .setMessage("Host presses: "+presses+"\n"+details+
+            runOnUiThread(()->new AlertDialog.Builder(this).setTitle("Boot and input diagnostics")
+                    .setMessage(bootLabel+"\n"+performanceLabel+"\n"+
+                            (display.bitmap==null?"No decoded frame":display.bitmap.getWidth()+"×"+display.bitmap.getHeight()+
+                            (screenLooksBlank()?" · blank sample":" · visible pixels"))+
+                            "\nHost presses: "+presses+"\n"+details+
                     "\n\nTap inside the guest, then reopen this dialog. Mouse counts button transitions; adb_ok counts completed Android input commands.")
                     .setPositiveButton("OK",null).show());
         },"Guest input diagnostics").start();
@@ -850,8 +906,8 @@ public final class ConsoleActivity extends Page {
             if(type==MotionEvent.ACTION_DOWN) {
                 releaseInput();
                 if(!v.contains(e.getX(),e.getY()))return false;
-                progress.setVisibility(View.GONE);
-                watching=null;
+                hideProgress=true;
+                if(!screenLooksBlank())progress.setVisibility(View.GONE);
                 if(keyboardRow.getVisibility()!=View.VISIBLE) requestFocus();
                 touchGesture=!realMouse(e) && !mouseMode && touch!=null && touch.available();
                 if(touchGesture) gestureChannel=touch;

@@ -30,7 +30,9 @@ profile = sys.argv[5] if len(sys.argv) > 5 else "balanced"
 acceleration = sys.argv[6] if len(sys.argv) > 6 else "auto"
 input_mode = sys.argv[7] if len(sys.argv) > 7 else "native"
 PROFILES = {
-    "ultra": (480, 854, 4),
+    # Keep the virtual panel at the known phone geometry during boot.
+    # Ultra can request a smaller logical display once the framework is ready.
+    "ultra": (720, 1280, 4),
     "fast": (640, 1136, 4),
     "balanced": (720, 1280, 4),
     "parallel": (720, 1280, 6),
@@ -85,6 +87,11 @@ touch_lock = threading.Lock()
 guest = None
 failure = None
 phase = b"F"
+boot_origin = time.monotonic()
+PHASE_LABELS = {b"F": "firmware", b"K": "kernel", b"I": "Android init", b"A": "APEX",
+                b"Z": "Android runtime", b"G": "display service", b"C": "app preparation",
+                b"U": "UI resources", b"R": "runtime restarted", b"D": "boot complete",
+                b"P": "kernel panic"}
 launch_stage = "Checking the virtual machine"
 
 
@@ -246,9 +253,15 @@ def arm_acceleration(binary):
         available = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text()).group(1)) // 1024
     except (OSError, AttributeError, ValueError):
         available = 0
-    tb_cache = 1024 if available >= int(memory) + 2304 else 512 if available >= int(memory) + 1024 else 384
+    # Keep the 0.3.6 cache budget for Balanced and Battery. Android can
+    # kill the Termux process even when /proc/meminfo looks generous.
+    tb_cache = 512 if profile in ("fast", "parallel", "ultra") and available >= int(memory) + 1536 else 384
+    # EDK2 2025.11 can loop on the first instruction after switching
+    # address sizes with QEMU's "max" CPU (tianocore/edk2#11962).
+    # A76 keeps the firmware on the 48-bit path and supports ARMv8.2.
+    print("ARM64 CPU: cortex-a76, TCG cache %d MiB" % tb_cache, file=log)
     return ["-machine", "virt,gic-version=3", "-accel", f"tcg,thread=multi,tb-size={tb_cache}",
-            "-cpu", "max,pauth-impdef=on"]
+            "-cpu", "cortex-a76"]
 
 
 def arm_args():
@@ -280,6 +293,8 @@ def arm_args():
         if bridge.supported:
             # ADB stays on a private Unix socket even when Internet is disabled.
             net += (",restrict=on" if network == "off" else "") + ",hostfwd=unix:" + bridge.forward_path + "-:5555"
+    print(f"ARM64 {profile} {width}x{height}, {cores} vCPU, {memory} MiB, {accelerator}, "
+          f"input={input_mode}, internet={network}", file=log)
     return [binary, "-name", "PocketTwinArm", *engine,
             "-smp", str(cores), "-m", memory, "-uuid", str(identity),
             "-object", "iothread,id=pt-disk",
@@ -330,7 +345,10 @@ def watch_boot(channel):
     global phase
     with channel, channel.makefile("rb") as console:
         for line in iter(lambda: console.readline(4096), b""):
-            if b"Linux version " in line or b"Kernel command line:" in line:
+            old = phase
+            if b"Kernel panic - not syncing" in line:
+                phase = b"P"
+            elif b"Linux version " in line or b"Kernel command line:" in line:
                 phase = b"K"
             elif b"init: init first stage started" in line or b"init: Parsing file /system/" in line:
                 phase = b"I"
@@ -348,6 +366,8 @@ def watch_boot(channel):
                 phase = b"R"
             elif b"sys.boot_completed=1" in line and b"processing action" in line:
                 phase = b"D"
+            if phase != old:
+                print("ARM64 boot +%ds: %s" % (time.monotonic() - boot_origin, PHASE_LABELS[phase]), file=log)
 
 
 def start():
@@ -652,7 +672,7 @@ class AndroidInput:
             if not self.online:
                 result = self.call("connect", self.target, guest=False)
                 answer = (result.stdout + result.stderr).lower() if result else ""
-                self.state = "ADB waiting for Android to boot"
+                self.state = "Waiting for guest ADB" if phase == b"D" else "ADB waiting for Android to boot"
                 if "auth" in answer:
                     self.state = "ADB authorization needed inside Android"
             result = self.call("get-state")
@@ -660,6 +680,7 @@ class AndroidInput:
                 self.state = "ADB authorization needed inside Android"
             is_device = bool(result and result.returncode == 0 and result.stdout.strip() == "device")
             if is_device and not configured:
+                self.state = "ADB connected, waiting for Android services"
                 # wm size also proves the framework is alive, not just adbd.
                 reported = self.shell("wm", "size") if self.shell("getprop", "sys.boot_completed") == "1" else None
                 if reported and re.search(r"\d+x\d+", reported):
@@ -690,8 +711,9 @@ class AndroidInput:
                     tmp.write_text(json.dumps(original))
                     tmp.replace(saved)
             if saved.exists():
-                self.shell("wm", "size", "480x854")
-                self.shell("wm", "density", "220")
+                # Establish a useful dp width before shrinking the display.
+                if self.shell("wm", "density", "220") is not None:
+                    self.shell("wm", "size", "480x854")
                 # Turn off Android's framework transitions in Ultra.
                 for k in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
                     self.shell("settings", "put", "global", k, "0")

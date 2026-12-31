@@ -28,6 +28,8 @@ public final class MachineActivity extends Page {
         page("PERSONAL  /  QEMU","Virtual machine");
         LinearLayout vm = card("Boot options");
         note(vm,"Choose one guest at a time. Each has its own storage. Shut down before switching. Software emulation can be slow and hot.");
+        action(vm,"Start ARM64 with display recovery",false,() -> boot("arm64",true));
+        note(vm,"For a black screen, first shut down the running guest. Recovery uses the same disks, Canvas, 720×1280, 3 GiB, software CPU, native input and no networking for one launch.");
         note(vm,"Guest memory");
         ram = new Spinner(this);
         ram.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,
@@ -39,8 +41,9 @@ public final class MachineActivity extends Page {
         performance.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,
                 new String[]{"Fast • 640×1136, 4 vCPU","Balanced • 720×1280, 4 vCPU",
                         "Parallel • 720×1280, up to 6 vCPU","Battery • 640×1136, 2 vCPU",
-                        "Ultra • 480×854, 4 vCPU, no animations"}));
-        performance.setSelection(getSharedPreferences("machine",MODE_PRIVATE).getInt("performance",0));
+                        "Ultra • 480×854 after boot, 4 vCPU"}));
+        // Do not silently repeat a saved 0.3.10 Ultra boot after upgrading.
+        performance.setSelection(getSharedPreferences("machine",MODE_PRIVATE).getInt("bootProfileV2",1));
         vm.addView(performance,new LinearLayout.LayoutParams(MATCH,dp(48)));
         hardware=new CheckBox(this);
         hardware.setText("Use hardware CPU virtualization if available");
@@ -48,7 +51,7 @@ public final class MachineActivity extends Page {
         hardware.setChecked(getSharedPreferences("machine",MODE_PRIVATE).getBoolean("hardware",true));
         vm.addView(hardware);
         note(vm,"KVM is probed before boot; if inaccessible, uses multithreaded TCG. Guest may choose a different display resolution. Parallel may increase heat.");
-        note(vm,"Ultra changes Android’s logical resolution and animation settings when the private Android connection is ready. Other profiles restore the saved settings.");
+        note(vm,"Ultra boots at 720×1280. With Android controls connected, it then requests 480×854 and disables animations. Choose Balanced with Android controls to restore saved overrides.");
         note(vm,"ARM64 input backend (next boot)");
         inputMode=new Spinner(this);
         inputMode.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,
@@ -116,8 +119,9 @@ public final class MachineActivity extends Page {
                     "App info",() -> open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                             Uri.parse("package:"+getPackageName()))));
     }
-    private void boot(String mode) {
-        if (mode.equals("arm64") && ram.getSelectedItemPosition() < 1) {
+    private void boot(String mode) { boot(mode,false); }
+    private void boot(String mode,boolean recovery) {
+        if (!recovery && mode.equals("arm64") && ram.getSelectedItemPosition() < 1) {
             toast("Choose at least 2 GiB for ARM64."); return;
         }
         if (checkSelfPermission(Machine.PERMISSION) != PackageManager.PERMISSION_GRANTED) {
@@ -127,11 +131,12 @@ public final class MachineActivity extends Page {
             int choice=performance.getSelectedItemPosition();
             String[] profiles={"fast","balanced","parallel","quiet","ultra"};
             String[] inputModes={"android","usb","native"};
-            getSharedPreferences("machine",MODE_PRIVATE).edit().putInt("performance",choice)
+            if (!recovery) getSharedPreferences("machine",MODE_PRIVATE).edit().putInt("bootProfileV2",choice)
                     .putBoolean("hardware",hardware.isChecked()).putInt("inputMode",inputMode.getSelectedItemPosition()).apply();
-            engine.start(this,mode,1024 * (ram.getSelectedItemPosition()+1),network.isChecked(),
+            if (recovery) engine.start(this,mode,3072,false,"balanced",false,"native");
+            else engine.start(this,mode,1024 * (ram.getSelectedItemPosition()+1),network.isChecked(),
                     profiles[choice],hardware.isChecked(),inputModes[inputMode.getSelectedItemPosition()]);
-            open(new Intent(this,ConsoleActivity.class).putExtra("starting",true)
+            open(new Intent(this,ConsoleActivity.class).putExtra("starting",true).putExtra("recovery",recovery)
                     .putExtra("import",mode.equals("arm64")));
         } catch (IOException | RuntimeException e) {
             toast("Couldn’t run Termux. Check installation, permission and external apps setting.");

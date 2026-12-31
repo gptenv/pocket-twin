@@ -101,6 +101,7 @@ final class Machine {
         try (Socket socket = new Socket()) {
             attach(socket,'B');
             switch (socket.getInputStream().read()) {
+                case 'P': return "Guest kernel panic. Shut down the guest and use display recovery.";
                 case 'F': return "Starting firmware";
                 case 'K': return "Starting the ARM64 kernel";
                 case 'I': return "Loading Android services";
