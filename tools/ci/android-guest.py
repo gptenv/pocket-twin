@@ -62,6 +62,8 @@ with tempfile.TemporaryDirectory(prefix="pt-") as temp:
             try:
                 status = diag()
                 print(status, flush=True)
+                if "guest ADB" in status or "offline" in status:
+                    print(adb("devices"),flush=True)
                 if "Android input ready" in status:
                     break
                 if "authorization needed" in status or "forwarding probe failed" in status:
@@ -71,6 +73,8 @@ with tempfile.TemporaryDirectory(prefix="pt-") as temp:
             time.sleep(10)
         else:
             raise RuntimeError("Android did not expose a ready input service")
+        adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        adb("shell", "wm", "dismiss-keyguard")
         adb("shell", "am", "start", "-W", "-a", "android.settings.SETTINGS")
         def screen():
             adb("shell", "uiautomator", "dump", "/data/local/tmp/pt-ui.xml")

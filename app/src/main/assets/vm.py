@@ -667,7 +667,15 @@ class AndroidInput:
             t.start()
 
     def connect(self):
+        # The local forwarding socket accepts connections even while the
+        # guest is in UEFI. ADB can retain that offline transport indefinitely.
+        self.state = "ADB waiting for Android to boot"
+        deadline = time.monotonic() + 180
+        while phase != b"D" and time.monotonic() < deadline:
+            if self.closed.wait(2):
+                return
         configured = False
+        offline_since = None
         while not self.closed.is_set():
             if not self.online:
                 result = self.call("connect", self.target, guest=False)
@@ -676,7 +684,17 @@ class AndroidInput:
                 if "auth" in answer:
                     self.state = "ADB authorization needed inside Android"
             result = self.call("get-state")
-            if result and "unauthorized" in (result.stdout + result.stderr).lower():
+            detail = (result.stdout + result.stderr).lower() if result else ""
+            if "offline" in detail:
+                self.state = "Guest ADB offline, waiting for Android"
+                if offline_since is None:
+                    offline_since = time.monotonic()
+                elif time.monotonic() - offline_since >= 20:
+                    self.call("disconnect", self.target, guest=False)
+                    offline_since = None
+            else:
+                offline_since = None
+            if "unauthorized" in detail:
                 self.state = "ADB authorization needed inside Android"
             is_device = bool(result and result.returncode == 0 and result.stdout.strip() == "device")
             if is_device and not configured:
