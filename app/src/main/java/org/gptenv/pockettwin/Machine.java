@@ -46,7 +46,7 @@ final class Machine {
         }
     }
 
-    void start(Context c,String boot,int ram,boolean online) throws IOException {
+    void start(Context c,String boot,int ram,boolean online,String profile,boolean autoAccel) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (InputStream script = c.getAssets().open("vm.py")) {
             byte[] buf = new byte[4096];
@@ -56,7 +56,7 @@ final class Machine {
         StringBuilder token = new StringBuilder();
         for (byte b : key) token.append(String.format(java.util.Locale.US,"%02x",b & 255));
         String[] arguments = {"-c",bytes.toString("UTF-8"),Integer.toString(port),
-                boot,Integer.toString(ram),online ? "on" : "off"};
+                boot,Integer.toString(ram),online ? "on" : "off",profile,autoAccel?"auto":"tcg"};
         Intent request = new Intent(CALL).setClassName("com.termux","com.termux.app.RunCommandService")
                 .putExtra(CALL+"_PATH","/data/data/com.termux/files/usr/bin/python")
                 .putExtra(CALL+"_ARGUMENTS",arguments)
@@ -79,6 +79,19 @@ final class Machine {
             char net = (char)input.readUnsignedByte();
             if ((arch != 'A' && arch != 'X') || (net != '0' && net != '1')) throw new IOException();
             return (arch == 'A' ? "ARM64" : "x86-64") + (net == '1' ? " · NAT on" : " · Offline");
+        }
+    }
+
+    String performanceInfo() throws IOException {
+        try(Socket socket=new Socket()) {
+            attach(socket,'E');
+            ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+            InputStream in=socket.getInputStream();
+            for(int ch;(ch=in.read())!=-1 && ch!=10;) {
+                if(bytes.size()>=256) throw new IOException("Invalid performance response");
+                bytes.write(ch);
+            }
+            return bytes.toString("UTF-8");
         }
     }
 

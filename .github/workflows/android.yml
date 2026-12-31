@@ -36,6 +36,21 @@ jobs:
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
           "$RUNNER_TEMP/viewer-test"
 
+  guest-input:
+    name: Verify real guest evdev input
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install test kernel and virtual hardware
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 seabios ipxe-qemu linux-image-generic busybox-static cpio zstd
+      - name: Check actual guest touchscreen, mouse and keyboard events
+        run: bash tools/ci/guest-input.sh
+
   apk:
     name: Build ${{ matrix.variant }}
     runs-on: ubuntu-latest

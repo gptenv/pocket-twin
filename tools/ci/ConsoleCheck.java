@@ -115,6 +115,10 @@ public final class ConsoleCheck {
         String expected = args[1].equals("arm64") ? "ARM64" : "x86-64";
         expected += args[2].equals("on") ? " · NAT on" : " · Offline";
         if (!expected.equals(machine.status())) throw new AssertionError("Wrong guest or network");
+        String perf=machine.performanceInfo();
+        if (!perf.contains("vCPU") || !(perf.startsWith("TCG") || perf.startsWith("KVM")))
+            throw new AssertionError("Missing performance status: "+perf);
+        System.out.println("Guest engine: "+perf);
         if (!fullBoot && args[1].equals("arm64") != machine.bootProgress().equals("Starting firmware"))
             throw new AssertionError("Unexpected boot progress for blank disk");
         if (!fullBoot) InputCheck.device(machine);
