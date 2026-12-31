@@ -299,8 +299,8 @@ public final class ConsoleActivity extends Page {
         lastFrameTime = 0;
         boolean importing = starting && getIntent().getBooleanExtra("import",false);
         reconnect.setVisibility(View.GONE);
-        banner.setText(importing ? "Waiting for Termux to start ARM64 Android…"
-                : starting ? "Starting QEMU in Termux…" : "Connecting to local display…");
+        banner.setText(importing ? "Preparing native ARM64 Android…"
+                : starting ? "Starting native QEMU…" : "Connecting to local display…");
         banner.setVisibility(View.VISIBLE);
         display.setBitmap(null);
         if (gpu != null) gpu.frame(null);
@@ -330,7 +330,7 @@ public final class ConsoleActivity extends Page {
                 });
             }
             @Override public String launchError() {
-                return LaunchResult.error(ConsoleActivity.this);
+                return NativeVm.lastError;
             }
             @Override public void report(String message) {
                 runOnUiThread(() -> {
@@ -353,7 +353,6 @@ public final class ConsoleActivity extends Page {
                     if (!checked) {
                         checked = true;
                         starting = false;
-                        LaunchResult.connected(ConsoleActivity.this);
                         connectTouch();
                         showStatus(this);
                     }
@@ -477,7 +476,7 @@ public final class ConsoleActivity extends Page {
                         if (++failures < 3) {Thread.sleep(2000);continue;}
                         runOnUiThread(()->{
                             if(watching!=target)return;
-                            progress.setText("Lost contact with Termux. Check the running guest.");
+                            progress.setText("Lost contact with the native VM. Check the running guest.");
                             progress.setVisibility(View.VISIBLE);
                             reconnect.setVisibility(View.VISIBLE);
                         });

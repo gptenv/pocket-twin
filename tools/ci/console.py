@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as temp:
     private = Path(temp) / ".pocket-twin"
     private.mkdir()
     (private / "android.iso").write_bytes(bytes(2048 * 64))
-    subprocess.run(["javac", "-cp", sdk, "-d", temp, src / "Machine.java", src / "Rfb.java",
+    subprocess.run(["javac", "-cp", sdk, "-d", temp, src / "Machine.java", src / "NativeVm.java", src / "NativeVmService.java", src / "NativeInput.java", src / "Rfb.java",
                     src / "InputQueue.java", src / "TouchChannel.java", src / "Viewport.java",
                     root / "tools/ci/InputCheck.java",
                     src / "LaunchResult.java", src / "LaunchMessage.java",

@@ -27,12 +27,19 @@ final class Rfb implements Closeable {
     private int pointerMask;
     private volatile int frameRate=30;
     private volatile long lastRequestNanos;
-    private volatile Socket socket;
+    private volatile Machine.Peer socket;
     private volatile boolean closed;
     private volatile DataOutputStream output;
     private volatile Bitmap surface;
     private final ByteBuffer strip = ByteBuffer.allocate(256 * 1024).order(ByteOrder.LITTLE_ENDIAN);
     private final int[] colors = new int[strip.capacity() / 4];
+    private static final boolean NATIVE_BLIT;
+    static {
+        boolean loaded=false;
+        try { System.loadLibrary("pocketdisplay");loaded=true; }catch(LinkageError|SecurityException ignored){}
+        NATIVE_BLIT=loaded;
+    }
+    private static native boolean blitNative(Bitmap image,byte[] data,int x,int y,int w,int h);
 
     Rfb(Machine machine,Screen screen) {
         this.machine = machine;
@@ -46,18 +53,18 @@ final class Rfb implements Closeable {
     }
 
     void run(boolean starting, boolean importing) {
-        int tries = starting ? (importing ? 90 : 60) : 25;
+        int tries = starting ? (importing ? (machine.isNative()?1800:90) : 60) : 25;
         boolean retriedDisplay = false;
-        String reason = "Cannot reach the Pocket Twin runtime in Termux.";
+        String reason = "Waiting for Pocket Twin’s native runtime.";
         for (int i = 0; i < tries && !closed; i++) {
             boolean opened = false;
             boolean attached = false;
-            try (Socket client = new Socket()) {
+            try (Machine.Peer client = machine.displayPeer()) {
                 socket = client;
                 if (closed) return;
-                machine.attach(client,'V',screen::waiting);
+                machine.attachDisplay(client,screen::waiting);
                 attached = true;
-                screen.waiting("Connected to Termux. Opening the QEMU display…");
+                screen.waiting("Opening the private QEMU display…");
                 DataInputStream in = new DataInputStream(new BufferedInputStream(client.getInputStream(),65536));
                 DataOutputStream out = new DataOutputStream(client.getOutputStream());
                 negotiate(in,out);
@@ -86,16 +93,16 @@ final class Rfb implements Closeable {
                     screen.waiting("Display interrupted. Reconnecting…");
                     tries = i + 6;
                     reason = "The display disconnected and the runtime stopped answering.";
-                } else if (attached) reason = "Termux answered but the QEMU display handshake failed.";
+                } else if (attached) reason = "QEMU opened the display but the handshake failed.";
                 else if (socket != null && socket.isConnected()) reason = "The local runtime did not complete authentication.";
                 String error = screen.launchError();
                 if (error != null) { screen.report(error); return; }
-                if (i == 5 && !opened) screen.waiting(reason + " Retrying…");
+                if (i == 5 && !opened && !machine.isNative()) screen.waiting(reason + " Retrying…");
                 try { Thread.sleep(400); }
                 catch (InterruptedException ex) { Thread.currentThread().interrupt(); return; }
             } finally { output = null; }
         }
-        if (!closed) screen.report(reason + "\nCheck ~/.pocket-twin/latest.log, then tap Reconnect. "
+        if (!closed) screen.report(reason + "\nCheck the VM status, then tap Reconnect. "
                 + "If the guest is off, choose Leave and start it from Virtual machine.");
     }
 
@@ -154,9 +161,13 @@ final class Rfb implements Closeable {
                 int rows = Math.min(h-row,colors.length / w);
                 int n = rows*w;
                 in.readFully(strip.array(),0,n*4);
-                strip.asIntBuffer().get(colors,0,n);
-                for (int p=0; p<n; p++) colors[p] |= 0xff000000;
-                synchronized (surface) { surface.setPixels(colors,0,w,x,y+row,w,rows); }
+                synchronized (surface) {
+                    if(!NATIVE_BLIT || !blitNative(surface,strip.array(),x,y+row,w,rows)) {
+                        strip.asIntBuffer().get(colors,0,n);
+                        for(int p=0;p<n;p++)colors[p]|=0xff000000;
+                        surface.setPixels(colors,0,w,x,y+row,w,rows);
+                    }
+                }
                 row += rows;
             }
         }
@@ -275,7 +286,7 @@ final class Rfb implements Closeable {
     void keys(byte[] packet) { send(packet); }
 
     private void disconnect() {
-        Socket client = socket;
+        Machine.Peer client = socket;
         try { if (client != null) client.close(); }
         catch (IOException ignored) {}
     }

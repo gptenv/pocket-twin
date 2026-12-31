@@ -13,6 +13,15 @@ mkdir -p out build
 temp=$(mktemp -d "$PWD/build/apk.XXXXXXXX")
 trap 'rm -rf "$temp"' EXIT
 bash tools/build-viewer.sh "$temp/lib"
+bundle=${POCKET_NATIVE_BUNDLE:?Set POCKET_NATIVE_BUNDLE to the verified native engine bundle}
+for abi in arm64-v8a x86_64; do
+    test -s "$bundle/lib/$abi/libpt_qemu_system_aarch64.so"
+    cp "$bundle/lib/$abi/"*.so "$temp/lib/$abi/"
+done
+mkdir -p "$temp/assets/native-firmware"
+cp -a "$bundle/assets/." "$temp/assets/native-firmware/"
+# Do not ship the historical Termux/Python control runtime in the native app.
+
 "$bt/aapt2" compile --dir "$src/res" -o "$temp/res.zip"
 
 sign() {
@@ -30,7 +39,7 @@ assemble() {
     if [[ $variant == debug ]]; then
         flags+=(--debug-mode --rename-manifest-package org.gptenv.pockettwin.debug)
     fi
-    "$bt/aapt2" link -I "$android" --manifest "$src/AndroidManifest.xml" -A "$src/assets" \
+    "$bt/aapt2" link -I "$android" --manifest "$src/AndroidManifest.xml" -A "$temp/assets" \
         --version-code "$version" --version-name "0.3.$version" --replace-version \
         --java "$dir/generated" -o "$dir/raw.apk" "${flags[@]}" "$temp/res.zip"
     find "$src/java" "$dir/generated" -name '*.java' -print0 | \

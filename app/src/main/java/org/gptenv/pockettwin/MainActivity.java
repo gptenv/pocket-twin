@@ -87,7 +87,7 @@ public final class MainActivity extends Page {
         }
         if (!work) {
             LinearLayout vm = card("Separate operating system");
-            note(vm,"Boot ARM64 Android or Android-x86 on separate disks with QEMU in Termux.");
+            note(vm,"Boot ARM64 Android on an app-owned native QEMU engine with separate storage.");
             action(vm,"Virtual machine",false,() -> go(MachineActivity.class));
         }
         LinearLayout line = card("Cellular service");

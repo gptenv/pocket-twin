@@ -340,3 +340,34 @@ JNIEXPORT void JNICALL JMETHOD(destroy)(JNIEnv *env, jclass cls, jlong ptr) {
     release_viewer((Viewer *)(intptr_t)ptr);
 }
 #endif
+
+JNIEXPORT jboolean JNICALL
+Java_org_gptenv_pockettwin_Rfb_blitNative(JNIEnv *env, jclass cls, jobject bitmap,
+        jbyteArray rgb, jint x, jint y, jint w, jint h) {
+    (void) cls;
+    AndroidBitmapInfo info;
+    if (!bitmap || !rgb || x < 0 || y < 0 || w <= 0 || h <= 0 ||
+        AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        (uint64_t)x + w > info.width || (uint64_t)y + h > info.height ||
+        (uint64_t)w * h * 4 > (uint64_t)(*env)->GetArrayLength(env, rgb)) return JNI_FALSE;
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    jbyte *data = (*env)->GetPrimitiveArrayCritical(env, rgb, NULL);
+    if (!data) {
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return JNI_FALSE;
+    }
+    /* QEMU sends B,G,R,unused little-endian pixels; Android needs R,G,B,A. */
+    const uint32_t *src = (const uint32_t *)data;
+    for (int row = 0; row < h; ++row) {
+        uint32_t *dst = (uint32_t *)((uint8_t *)pixels + (size_t)(y+row)*info.stride) + x;
+        for (int col = 0; col < w; ++col) {
+            uint32_t p = src[(size_t)row*w + col];
+            dst[col] = 0xff000000u | ((p & 0xffu) << 16) | (p & 0xff00u) | ((p >> 16) & 0xffu);
+        }
+    }
+    (*env)->ReleasePrimitiveArrayCritical(env, rgb, data, JNI_ABORT);
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return JNI_TRUE;
+}

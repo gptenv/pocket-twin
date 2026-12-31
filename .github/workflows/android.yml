@@ -1,7 +1,7 @@
 name: Android APKs
 on:
   push:
-    branches: [main]
+    branches: [main, native-engine-preview]
   workflow_dispatch:
 
 concurrency:
@@ -55,7 +55,7 @@ jobs:
   apk:
     name: Build ${{ matrix.variant }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -71,6 +71,12 @@ jobs:
       - name: Install Android SDK components
         run: |
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+      - name: Prepare verified Android-native engine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y patchelf
+          bash tools/native/prepare.sh "$RUNNER_TEMP/native-bundle"
+          echo "POCKET_NATIVE_BUNDLE=$RUNNER_TEMP/native-bundle" >> "$GITHUB_ENV"
       - name: Build installable debug APK
         if: matrix.variant == 'debug'
         env:
@@ -97,6 +103,23 @@ jobs:
             echo "::warning::Production signing is not configured. The unsigned APK requires signing before installation."
           fi
           bash tools/build.sh release
+      - name: Smoke test installed native engine on Android
+        if: matrix.variant == 'debug'
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          sudo chmod a+rw /dev/kvm
+          sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64"
+          emulator -avd pt -no-window -no-audio -gpu swiftshader_indirect -no-snapshot -no-boot-anim > "$RUNNER_TEMP/avd.log" 2>&1 &
+          timeout 180 adb wait-for-device
+          timeout 300 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          adb install out/pocket-twin-debug.apk
+          bash tools/native/test/build.sh "$RUNNER_TEMP/native-test"
+          adb install "$RUNNER_TEMP/native-test/test.apk"
+          timeout 180 adb shell am instrument -w -r org.gptenv.pockettwin.test/org.gptenv.pockettwin.NativeSmoke | tee "$RUNNER_TEMP/native-test.log"
+          adb logcat -d -s PocketTwinNative:I | tail -100
+          grep -q NATIVE_SMOKE_OK "$RUNNER_TEMP/native-test.log"
       - name: Publish APK and SHA-256
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

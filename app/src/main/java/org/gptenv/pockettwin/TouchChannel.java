@@ -8,7 +8,8 @@ import java.net.Socket;
 /** Authenticated, independent QMP touch stream; QEMU releases all contacts on EOF. */
 final class TouchChannel implements AutoCloseable {
     interface Listener { void state(boolean available,String reason); }
-    private final Socket socket = new Socket();
+    private final Socket socket;
+    private volatile NativeInput nativeInput;
     private final InputQueue queue = new InputQueue("Guest touch input");
     private final Listener listener;
     private volatile boolean closed, available, connected, androidBridge;
@@ -20,9 +21,18 @@ final class TouchChannel implements AutoCloseable {
 
     TouchChannel(Machine machine,Listener listener) {
         this.listener = listener;
+        socket=machine.isNative()?null:new Socket();
         queue.offer(0,() -> {
             try {
                 if (closed) return;
+                if(machine.isNative()){
+                    NativeVm vm=NativeVm.running();
+                    if(!vm.ready)throw new IOException("Guest starting");
+                    NativeInput input=new NativeInput(vm);nativeInput=input;
+                    if(closed){input.close();return;}
+                    available=vm.nativeInput;connected=true;
+                    listener.state(available,"");return;
+                }
                 machine.attach(socket,'I');
                 socket.setSoTimeout(12000);
                 in = new DataInputStream(socket.getInputStream());
@@ -56,6 +66,8 @@ final class TouchChannel implements AutoCloseable {
         if (events.length==0 || events.length%8!=0) return false;
         if (!queue.offer(0,()->{
             try {
+                NativeInput nativeChannel=nativeInput;
+                if(nativeChannel!=null){if(!closed)nativeChannel.keys(events,compatibility);return;}
                 for(int offset=0;offset<events.length && !closed;) {
                     int size=Math.min(32*8,events.length-offset);
                     out.writeByte(compatibility?19:18);
@@ -76,6 +88,7 @@ final class TouchChannel implements AutoCloseable {
         return queue.offer(0,() -> {
             try {
                 if (closed) return;
+                if(nativeInput!=null){nativeInput.navigation(command);return;}
                 out.writeByte(command);
                 if (in.readUnsignedByte()!= '1')
                     fail("Guest input device is not ready. Reconnect after boot.");
@@ -90,6 +103,7 @@ final class TouchChannel implements AutoCloseable {
         if (!queue.offer(group,()->{
             try {
                 if(closed)return;
+                if(nativeInput!=null){nativeInput.mouse(x,y,buttons,wheel);return;}
                 out.write(packet);
                 if(in.readUnsignedByte()!='1')fail("Guest mouse unavailable. Reconnect after boot.");
             } catch(IOException ex){fail("Guest mouse disconnected. Reconnect.");}
@@ -114,6 +128,12 @@ final class TouchChannel implements AutoCloseable {
         if (!queue.offer(group,() -> {
             try {
                 if (closed) return;
+                if(nativeInput!=null){
+                    int[] cx=new int[10],cy=new int[10];int cm=0;
+                    for(int at=1;at<frame.length;at+=5){int slot=frame[at]&255;cm|=1<<slot;
+                        cx[slot]=((frame[at+1]&255)<<8)|(frame[at+2]&255);cy[slot]=((frame[at+3]&255)<<8)|(frame[at+4]&255);}
+                    nativeInput.contacts(cm,cx,cy);return;
+                }
                 out.write(frame);
                 if (in.readUnsignedByte()!='1')
                     fail("Guest touchscreen driver is not ready. Use Mouse in the menu, or reconnect after Android boots.");
@@ -127,7 +147,8 @@ final class TouchChannel implements AutoCloseable {
     }
     @Override public void close() {
         closed=true; available=false; connected=false;
-        try { socket.close(); } catch (IOException ignored) {}
+        if(socket!=null)try { socket.close(); } catch (IOException ignored) {}
+        NativeInput n=nativeInput;if(n!=null)new Thread(n::close,"Release guest input").start();
         queue.close();
     }
 }

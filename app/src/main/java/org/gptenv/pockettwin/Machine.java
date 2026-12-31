@@ -20,8 +20,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 final class Machine {
-    static final String PERMISSION = "com.termux.permission.RUN_COMMAND";
-    private static final String CALL = "com.termux.RUN_COMMAND";
+    private final boolean nativeMode;
     private static final SecureRandom RNG = new SecureRandom();
     private final int port;
     private final byte[] key;
@@ -29,42 +28,47 @@ final class Machine {
     Machine(int port,byte[] key) {
         this.port = port;
         this.key = key.clone();
+        nativeMode=false;
     }
 
     Machine(Context context) {
-        SharedPreferences prefs = context.getSharedPreferences("console",Context.MODE_PRIVATE);
-        String secret = prefs.getString("secret",null);
-        if (secret == null) {
-            key = new byte[32];
-            RNG.nextBytes(key);
-            port = 32000 + RNG.nextInt(29000);
-            prefs.edit().putInt("port",port).putString("secret",
-                    Base64.encodeToString(key,Base64.NO_WRAP)).apply();
-        } else {
-            key = Base64.decode(secret,Base64.NO_WRAP);
-            port = prefs.getInt("port",0);
-        }
+        nativeMode=true;
+        port=0;key=new byte[0];
     }
-
-    void start(Context c,String boot,int ram,boolean online,String profile,boolean autoAccel,String inputMode) throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (InputStream script = c.getAssets().open("vm.py")) {
-            byte[] buf = new byte[4096];
-            int read;
-            while ((read = script.read(buf)) != -1) bytes.write(buf,0,read);
+    boolean isNative() { return nativeMode; }
+    static final class Peer implements java.io.Closeable {
+        final Socket tcp;
+        final android.net.LocalSocket local;
+        Peer(boolean nativeMode) {
+            tcp=nativeMode?null:new Socket();
+            local=nativeMode?new android.net.LocalSocket():null;
         }
-        StringBuilder token = new StringBuilder();
-        for (byte b : key) token.append(String.format(java.util.Locale.US,"%02x",b & 255));
-        String[] arguments = {"-c",bytes.toString("UTF-8"),Integer.toString(port),
-                boot,Integer.toString(ram),online ? "on" : "off",profile,autoAccel?"auto":"tcg",inputMode};
-        Intent request = new Intent(CALL).setClassName("com.termux","com.termux.app.RunCommandService")
-                .putExtra(CALL+"_PATH","/data/data/com.termux/files/usr/bin/python")
-                .putExtra(CALL+"_ARGUMENTS",arguments)
-                .putExtra(CALL+"_STDIN",token.toString() + "\n")
-                .putExtra(CALL+"_WORKDIR","/data/data/com.termux/files/home")
-                .putExtra(CALL+"_PENDING_INTENT",LaunchResult.begin(c))
-                .putExtra(CALL+"_BACKGROUND",true);
-        if (c.startService(request) == null) throw new IOException("Termux unavailable");
+        InputStream getInputStream() throws IOException { return local!=null?local.getInputStream():tcp.getInputStream(); }
+        OutputStream getOutputStream() throws IOException { return local!=null?local.getOutputStream():tcp.getOutputStream(); }
+        void setSoTimeout(int ms) throws IOException { if(local!=null)local.setSoTimeout(ms);else tcp.setSoTimeout(ms); }
+        boolean isConnected(){return local!=null?local.isConnected():tcp.isConnected();}
+        @Override public void close() throws IOException {if(local!=null)local.close();else tcp.close();}
+    }
+    Peer displayPeer(){return new Peer(nativeMode);}
+    void attachDisplay(Peer peer,Consumer<String> waiting) throws IOException {
+        if(!nativeMode){attach(peer.tcp,'V',waiting);return;}
+        NativeVm vm=NativeVm.running();
+        if(!vm.ready){if(waiting!=null)waiting.accept(vm.stage);throw new java.net.ConnectException("Guest starting");}
+        peer.local.connect(new android.net.LocalSocketAddress(vm.displaySocket.getAbsolutePath(),
+                android.net.LocalSocketAddress.Namespace.FILESYSTEM));
+        peer.setSoTimeout(30000);
+    }
+    void power(char command) throws IOException {
+        if(nativeMode){NativeVm.running().power(command=='Q');return;}
+        try(Socket s=new Socket()){attach(s,command);}
+    }
+    void start(Context c,android.net.Uri image,int ram,boolean online,String profile,boolean autoAccel,boolean nativeInput) throws IOException {
+        if(NativeVm.current!=null)throw new IOException("A guest is already starting or running");
+        NativeVm.lastError=null;
+        Intent intent=new Intent(c,NativeVmService.class).setData(image)
+            .putExtra("ram",ram).putExtra("online",online).putExtra("profile",profile)
+            .putExtra("hardware",autoAccel).putExtra("nativeInput",nativeInput);
+        if(c.startForegroundService(intent)==null)throw new IOException("Could not start the native VM service");
     }
 
     static final class Rejected extends IOException {
@@ -72,6 +76,7 @@ final class Machine {
     }
 
     String status() throws IOException {
+        if(nativeMode){NativeVm vm=NativeVm.running();return "ARM64"+(vm.online?" · NAT on":" · Offline");}
         try (Socket socket = new Socket()) {
             attach(socket,'S');
             DataInputStream input = new DataInputStream(socket.getInputStream());
@@ -82,8 +87,8 @@ final class Machine {
         }
     }
 
-    String inputInfo() throws IOException { return info('D'); }
-    String performanceInfo() throws IOException { return info('E'); }
+    String inputInfo() throws IOException { return nativeMode?NativeInput.info(NativeVm.running()):info('D'); }
+    String performanceInfo() throws IOException { return nativeMode?NativeVm.running().performance():info('E'); }
     private String info(char command) throws IOException {
         try(Socket socket=new Socket()) {
             attach(socket,command);
@@ -98,9 +103,10 @@ final class Machine {
     }
 
     String bootProgress() throws IOException {
-        try (Socket socket = new Socket()) {
-            attach(socket,'B');
-            switch (socket.getInputStream().read()) {
+        int stage;
+        if(nativeMode)stage=NativeVm.running().phase;
+        else try(Socket socket=new Socket()){attach(socket,'B');stage=socket.getInputStream().read();}
+        switch(stage){
                 case 'P': return "Guest kernel panic. Shut down the guest and use display recovery.";
                 case 'F': return "Starting firmware";
                 case 'K': return "Starting the ARM64 kernel";
@@ -113,7 +119,6 @@ final class Machine {
                 case 'R': return "Android is restarting its app process";
                 case 'D': case '-': return "";
                 default: throw new IOException("Unknown guest boot stage");
-            }
         }
     }
 
