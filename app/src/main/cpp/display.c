@@ -341,6 +341,7 @@ JNIEXPORT void JNICALL JMETHOD(destroy)(JNIEnv *env, jclass cls, jlong ptr) {
 }
 #endif
 
+#ifdef __ANDROID__
 JNIEXPORT jboolean JNICALL
 Java_org_gptenv_pockettwin_Rfb_blitNative(JNIEnv *env, jclass cls, jobject bitmap,
         jbyteArray rgb, jint x, jint y, jint w, jint h) {
@@ -371,3 +372,5 @@ Java_org_gptenv_pockettwin_Rfb_blitNative(JNIEnv *env, jclass cls, jobject bitma
     AndroidBitmap_unlockPixels(env, bitmap);
     return JNI_TRUE;
 }
+
+#endif

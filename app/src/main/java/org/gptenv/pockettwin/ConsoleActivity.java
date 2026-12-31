@@ -547,7 +547,7 @@ public final class ConsoleActivity extends Page {
 
     private void networkInfo() {
         new AlertDialog.Builder(this).setTitle(machineLabel)
-                .setMessage((performanceLabel.isEmpty()?"":performanceLabel+" · "+frameRate+" FPS viewer limit\n\n")+"NAT shares outbound access through Termux. The guest sees Ethernet. Check a web page inside Android to confirm connectivity. Choose your data SIM in Galaxy SIM manager. Shut down the guest before changing its network setting.")
+                .setMessage((performanceLabel.isEmpty()?"":performanceLabel+" · "+frameRate+" FPS viewer limit\n\n")+"NAT shares outbound access through Pocket Twin. The guest sees Ethernet. Check a web page inside Android to confirm connectivity. Choose your data SIM in Galaxy SIM manager. Shut down the guest before changing its network setting.")
                 .setNeutralButton("Galaxy SIM options",(dialog,which) -> go(LineActivity.class))
                 .setPositiveButton("OK",null).show();
     }

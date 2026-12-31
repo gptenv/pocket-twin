@@ -111,8 +111,16 @@ jobs:
           sudo chmod a+rw /dev/kvm
           sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
           echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64"
-          emulator -avd pt -no-window -no-audio -gpu swiftshader_indirect -no-snapshot -no-boot-anim > "$RUNNER_TEMP/avd.log" 2>&1 &
-          timeout 180 adb wait-for-device
+          emulator -accel-check
+          emulator -avd pt -no-window -no-audio -gpu swiftshader -no-snapshot -no-boot-anim -memory 2048 -cores 2 -no-metrics > "$RUNNER_TEMP/avd.log" 2>&1 &
+          avd_pid=$!
+          trap 'tail -160 "$RUNNER_TEMP/avd.log" || true; kill "$avd_pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 120); do
+            kill -0 "$avd_pid" || { echo "Android test emulator exited"; exit 1; }
+            if adb devices | grep -qE "^emulator-[0-9]+[[:space:]]+device"; then break; fi
+            sleep 2
+          done
+          timeout 30 adb wait-for-device
           timeout 300 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
           adb install out/pocket-twin-debug.apk
           bash tools/native/test/build.sh "$RUNNER_TEMP/native-test"

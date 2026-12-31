@@ -120,7 +120,13 @@ final class NativeInput {
     private final Set<String> held=new HashSet<>();
     private int buttons,px,py;
     private boolean selected,closed;
-    NativeInput(NativeVm vm){this.vm=vm;}
+    NativeInput(NativeVm vm){
+        this.vm=vm;
+        synchronized(vm.inputLock){
+            if(vm.inputOwner!=null)vm.inputOwner.close();
+            vm.inputOwner=this;
+        }
+    }
     static String info(NativeVm vm){return (vm.nativeInput?"Native VirtIO multitouch and keyboard":"USB tablet and keyboard")+" · direct QMP · touch="+vm.touchCount+" mouse="+vm.mouseCount+" keys="+vm.keyCount;}
     private static JSONObject obj(Object... values){
         try{JSONObject o=new JSONObject();for(int i=0;i<values.length;i+=2)o.put((String)values[i],values[i+1]);return o;}

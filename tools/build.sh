@@ -42,7 +42,7 @@ assemble() {
     "$bt/aapt2" link -I "$android" --manifest "$src/AndroidManifest.xml" -A "$temp/assets" \
         --version-code "$version" --version-name "0.3.$version" --replace-version \
         --java "$dir/generated" -o "$dir/raw.apk" "${flags[@]}" "$temp/res.zip"
-    find "$src/java" "$dir/generated" -name '*.java' -print0 | \
+    find "$src/java" "$dir/generated" -name '*.java' ! -name LaunchResult.java ! -name LaunchMessage.java -print0 | \
         xargs -0 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android" \
             -classpath "$bt/core-lambda-stubs.jar" -d "$dir/classes"
     jar cf "$dir/code.jar" -C "$dir/classes" .
@@ -54,7 +54,7 @@ with zipfile.ZipFile(base / 'raw.apk', 'a', compression=zipfile.ZIP_DEFLATED) as
     for path in sorted((base / 'dex').glob('classes*.dex')):
         apk.write(path, path.name)
     for path in sorted((base.parent / 'lib').glob('*/*.so')):
-        apk.write(path, path.relative_to(base.parent).as_posix(), compress_type=zipfile.ZIP_STORED)
+        apk.write(path, path.relative_to(base.parent).as_posix(), compress_type=zipfile.ZIP_DEFLATED)
 PY
     "$bt/zipalign" -P 16 -f 4 "$dir/raw.apk" "$dir/aligned.apk"
     if [[ $variant == debug ]]; then

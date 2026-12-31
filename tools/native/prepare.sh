@@ -17,4 +17,4 @@ done
 mkdir -p "$out/assets"
 cp -a "$out/assets-arm64-v8a/." "$out/assets/"
 mkdir -p "$out/assets/provenance/x86_64"
-cp "$out/assets-x86_64/"{package-lock.json,InRelease} "$out/assets/provenance/x86_64/"
+cp "$out/assets-x86_64/"{package-lock.json,InRelease,source-owners.json} "$out/assets/provenance/x86_64/"

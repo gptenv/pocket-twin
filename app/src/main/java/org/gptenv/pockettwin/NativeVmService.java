@@ -19,7 +19,8 @@ public final class NativeVmService extends Service {
         Notification notification=new Notification.Builder(this,"vm").setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setContentTitle("Pocket Twin virtual machine").setContentText("Native Android guest is running or starting")
                 .setOngoing(true).setContentIntent(open).build();
-        startForeground(41,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        if(android.os.Build.VERSION.SDK_INT>=34)startForeground(41,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        else startForeground(41,notification);
         if(NativeVm.current!=null)return START_NOT_STICKY;
         try{
             NativeVm vm=new NativeVm(this,intent);NativeVm.lastError=null;NativeVm.current=vm;

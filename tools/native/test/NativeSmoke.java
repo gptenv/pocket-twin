@@ -40,7 +40,7 @@ public final class NativeSmoke extends Instrumentation {
                 "-device","usb-tablet","-device","usb-kbd","-device","virtio-multitouch-pci,display=pt-screen",
                 "-device","virtio-keyboard-pci,display=pt-screen","-nic","none","-display","none",
                 "-vnc","unix:"+vm.displaySocket.getAbsolutePath(),"-qmp","unix:"+vm.monitorSocket.getAbsolutePath()+",server=on,wait=off",
-                "-serial","none","-monitor","none");
+                "-serial","none","-monitor","none","-audio","none");
             process=((ProcessBuilder)command.invoke(vm,"qemu_system_aarch64",args,vm.home)).start();
             process.getOutputStream().close();
             final java.lang.Process child=process;

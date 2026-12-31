@@ -39,9 +39,12 @@ final class NativeVm {
     volatile boolean ready, stopping;
     volatile int touchCount, mouseCount, keyCount;
     volatile byte phase='F';
+    private volatile String launchDiagnostic;
     volatile String stage="Preparing native VM", accelerator="TCG";
     volatile java.lang.Process qemu;
     private Qmp monitor;
+    final Object inputLock=new Object();
+    NativeInput inputOwner;
     private int cache=384;
     private final String profile;
     private final Uri image;
@@ -288,7 +291,7 @@ final class NativeVm {
         while(qemu.isAlive()&&!stopping&&android.os.SystemClock.elapsedRealtime()<deadline){
             try{monitor=new Qmp(monitorSocket);ready=true;break;}catch(IOException e){Thread.sleep(250);}
         }
-        if(!ready&&!stopping)throw new IOException("Native QEMU did not open its monitor. Check the app's VM diagnostics.");
+        if(!ready&&!stopping)throw new IOException("Native QEMU did not open its monitor"+(launchDiagnostic==null?".":": "+launchDiagnostic));
         int code=qemu.waitFor();
         ready=false;note("Native QEMU exited with status "+code);
         if(code!=0&&!stopping)throw new IOException("Native QEMU exited with status "+code);
@@ -309,7 +312,9 @@ final class NativeVm {
                 else if(line.contains("sys.boot_completed=1")&&line.contains("processing action"))next='D';
                 if(next!=phase){phase=next;note("Guest boot stage "+(char)next);}
                 // Record only host launch errors, not untrusted guest serial text.
-                if(!ready&&line.startsWith("qemu-system-aarch64:"))android.util.Log.w(TAG,line.substring(0,Math.min(line.length(),300)));
+                if(!ready&&(line.startsWith("qemu-system-aarch64:")||line.startsWith("CANNOT LINK EXECUTABLE")||line.startsWith("Pocket Twin native engine"))){
+                    launchDiagnostic=line.substring(0,Math.min(line.length(),300));android.util.Log.w(TAG,launchDiagnostic);
+                }
             }
         }catch(IOException ignored){}
     }
