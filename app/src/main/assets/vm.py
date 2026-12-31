@@ -278,7 +278,7 @@ def arm_args():
         bridge = AndroidInput(binary, folder)
         if bridge.supported:
             # ADB stays on a private Unix socket even when Internet is disabled.
-            net += (",restrict=on" if network == "off" else "") + ",hostfwd=unix:" + str(bridge.endpoint) + "-:5555"
+            net += (",restrict=on" if network == "off" else "") + ",hostfwd=unix:" + bridge.endpoint.name + "-:5555"
     return [binary, "-name", "PocketTwinArm", *engine,
             "-smp", str(cores), "-m", memory, "-uuid", str(identity),
             "-object", "iothread,id=pt-disk",
@@ -587,7 +587,9 @@ class AndroidInput:
     def __init__(self, binary, folder):
         self.adb = shutil.which("adb")
         self.folder = folder
-        self.endpoint = home / "adb-guest.sock"
+        # QEMU 10.2.1's hostfwd parser treats the first dash as the
+        # guest separator; use a dashless relative path (cwd is private).
+        self.endpoint = home / "adbguest.sock"
         self.server = home / "adb-server.sock"
         self.target = "localfilesystem:" + str(self.endpoint)
         self.env = {**os.environ, "ADB_SERVER_SOCKET": "localfilesystem:" + str(self.server)}
@@ -605,9 +607,11 @@ class AndroidInput:
         try:
             test = subprocess.run([binary, "-machine", "virt", "-cpu", "cortex-a57",
                 "-m", "128", "-nodefaults", "-display", "none", "-serial", "none",
-                "-nic", "user,model=virtio-net-pci,restrict=on,hostfwd=unix:" + str(self.endpoint) + "-:5555",
+                "-nic", "user,model=virtio-net-pci,restrict=on,hostfwd=unix:" + self.endpoint.name + "-:5555",
                 "-monitor", "stdio", "-S"], input=b"quit\n", capture_output=True, timeout=8)
             self.supported = test.returncode == 0
+            if not self.supported:
+                print("Private forwarding probe:", test.stderr.decode(errors="replace")[-1000:], file=log)
         except (OSError, subprocess.SubprocessError):
             pass
         self.endpoint.unlink(missing_ok=True)
