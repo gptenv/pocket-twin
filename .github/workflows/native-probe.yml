@@ -8,16 +8,37 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         arch: [aarch64, x86_64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y patchelf
       - run: python3 tools/native/probe-packages.py "$RUNNER_TEMP/native" ${{ matrix.arch }}
+      - run: python3 tools/native/bundle.py "$RUNNER_TEMP/native" "$RUNNER_TEMP/lib" "$RUNNER_TEMP/assets"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: package-lock-${{ matrix.arch }}
-          path: ${{ runner.temp }}/native/package-lock.json
+          name: native-bundle-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/lib
+            ${{ runner.temp }}/assets
+      - name: Check binary on Android
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -eux
+          sudo chmod a+rw /dev/kvm
+          sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64"
+          emulator -avd pt -no-window -no-audio -gpu swiftshader_indirect -no-snapshot -no-boot-anim > "$RUNNER_TEMP/avd.log" 2>&1 &
+          timeout 180 adb wait-for-device
+          timeout 300 sh -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          adb shell mkdir -p /data/local/tmp/pt
+          adb push "$RUNNER_TEMP/lib/." /data/local/tmp/pt/
+          adb push "$RUNNER_TEMP/assets/." /data/local/tmp/pt/
+          adb shell 'cd /data/local/tmp/pt; chmod 755 *.so; export LD_LIBRARY_PATH=$PWD HOME=$PWD TMPDIR=$PWD; ./libpt_qemu_system_aarch64.so --version; ./libpt_qemu_img.so --version; ./libpt_qemu_system_aarch64.so -machine virt,gic-version=3 -cpu cortex-a76 -accel tcg,thread=multi -m 128 -smp 2 -nodefaults -display none -serial none -monitor stdio -S <<EOF
+          quit
+          EOF'
