@@ -1,6 +1,12 @@
 name: Real LineageOS input integration
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - app/src/main/assets/vm.py
+      - tools/ci/android-guest.py
+      - .github/workflows/android-guest.yml
 permissions:
   contents: read
 jobs:
