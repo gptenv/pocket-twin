@@ -4,7 +4,8 @@ Uses only packages whose bytes match the signed Termux package index. Programs
 are installed as native libraries so Android maps them from the signed APK's
 read-only code directory. No executable is copied to app-writable storage.
 """
-import hashlib, json, os, pathlib, re, shutil, subprocess, sys
+import hashlib, json, os, pathlib, re, shutil, subprocess, sys, tarfile
+from collections import defaultdict
 root=pathlib.Path(sys.argv[1]).resolve()
 dest=pathlib.Path(sys.argv[2]).resolve()
 assets=pathlib.Path(sys.argv[3]).resolve()
@@ -74,4 +75,19 @@ for directory in (prefix/"share/doc",prefix/"share/licenses"):
                     dst=licenses/directory.name/p.relative_to(directory)
                     dst.parent.mkdir(parents=True,exist_ok=True)
                     shutil.copyfile(p,dst)
+# Record ownership of each actual executable/library and the firmware.
+paths={str(p.relative_to(root/"root")) for p,_ in items.values()}
+paths.update(str((firmware/name).resolve().relative_to(root/"root")) for name in
+             ("edk2-aarch64-code.fd","edk2-arm-vars.fd"))
+owners=defaultdict(list)
+for deb in root.glob("*.deb"):
+    proc=subprocess.Popen(["dpkg-deb","--fsys-tarfile",str(deb)],stdout=subprocess.PIPE)
+    with tarfile.open(fileobj=proc.stdout,mode="r|*") as tar:
+        for member in tar:
+            name=member.name.removeprefix("./")
+            if name in paths:owners[deb.stem].append(name)
+    if proc.wait()!=0:raise RuntimeError("Cannot inspect package "+deb.name)
+covered={p for group in owners.values() for p in group}
+if not paths<=covered:raise RuntimeError("Missing source ownership "+str(paths-covered))
+(assets/"source-owners.json").write_text(json.dumps(dict(owners),indent=2))
 print("Bundled",len(items),"native files",sum(p.stat().st_size for p in dest.glob("*.so")),"bytes")
