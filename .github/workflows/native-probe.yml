@@ -34,7 +34,8 @@ jobs:
           export PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/emulator:${PATH}"
           yes | sdkmanager --licenses || true
           sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
-          timeout 120 bash -c 'yes no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64"'
+          # Non-interactive AVD creation: answer default "no" to custom hardware profile prompt and select a predefined device
+          timeout 120 bash -c 'echo no | avdmanager create avd --force -n pt -k "system-images;android-35;google_apis;x86_64" --device "pixel"'
           test -d "$HOME/.android/avd/pt.avd" || { echo "AVD pt not created"; exit 1; }
           emulator -avd pt -no-window -no-audio -gpu swiftshader_indirect -no-snapshot -no-boot-anim -no-metrics > "$RUNNER_TEMP/avd.log" 2>&1 &
           timeout 300 adb wait-for-device
